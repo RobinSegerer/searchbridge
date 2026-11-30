@@ -124,4 +124,38 @@ jobs:
           assert any(line.get("dedup_engine", "").startswith("Python")
                      for line in audit)
           print("Progress-enabled source retrieval and fast DOI dedup verified")
+
+          # Consensus overview and one-click optimizer, with no live APIs or models.
+          from seed_recall import Result
+          from unittest.mock import MagicMock
+          import consensus_harvesting as ch
+          seeds=[{"title":"Sleep quality and depression","abstract":"Sleep quality and depression in adults.","doi":"10.1234/a","publish_year":2024},
+                 {"title":"Depression and sleep quality","abstract":"Depression and sleep quality were measured.","doi":"10.1234/b","publish_year":2025}]
+          matches=[{"Rank":i,"Title":p["title"],"DOI":p["doi"],"PMID":str(i),"Status":"Matched via DOI"} for i,p in enumerate(seeds,1)]
+          mesh=[{"Term":"Depression","Documents":2,"Major topic":2,"% indexed":100,"Consensus ranks":"1, 2"},
+                {"Term":"Sleep","Documents":2,"Major topic":2,"% indexed":100,"Consensus ranks":"1, 2"}]
+          def mock_rank(rows,*args,**kwargs):
+              return rows
+          def mock_optimize(blocks,candidates,target,probe,rank_to_pmid,refine=False):
+              assert refine and len(blocks)>=2
+              q="\nAND\n".join("("+ " OR ".join(b)+")" for b in blocks)
+              return Result(query=q,baseline_found=frozenset(target),found=frozenset(target),
+                            baseline_total=100,total=20,target=frozenset(target),status="complete",
+                            precision_status="finished",history=[{"Step":0,"Query":q}],calls=2)
+          result.session_state["consensus_corpus"]=("What is the association between sleep quality and depression?",seeds,1)
+          result.session_state["consensus_mesh"]=(mesh,matches,2)
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"optimize",mock_optimize), patch.object(ch,"PubMedProbe",MagicMock()):
+              result.run(timeout=100)
+              assert not result.exception, "Consensus overview failed"
+              assert {"Seed papers","Title / abstract terms","MeSH terms"} <= {t.label for t in result.tabs}
+              assert not any("Text source" in str(x.label) for x in result.radio)
+              assert not any("MeSH descriptors" in str(x.label) for x in result.multiselect)
+              result.button(key="consensus_auto_generate").click()
+              result.run(timeout=100)
+              for issue in result.exception:
+                  print("CONSENSUS UI EXCEPTION:",issue.message)
+              assert not result.exception, "Consensus one-click generation failed"
+              assert result.session_state["consensus_recall_result"].total==20
+              assert result.session_state["consensus_recall_result"].status=="complete"
+          print("Consensus three result tabs and single-click optimization verified")
           PY
