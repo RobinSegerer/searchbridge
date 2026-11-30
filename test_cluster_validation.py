@@ -44,15 +44,14 @@ class TestClusterValidation(unittest.TestCase):
         self.assertNotIn("education",r.query)
         self.assertTrue(any(x["Status"]=="Would exclude seeds" and x["Missing PMIDs"]=="2" for x in r.block_rows))
 
-    def test_or_fallback_is_not_mislabeled_and(self):
+    def test_incompatible_clusters_do_not_become_or(self):
         p=build_plan([row("general knowledge"),row("Flynn effect")],[],Encoder())
         hits={'"general knowledge"[tiab]':{"1"},'"Flynn effect"[tiab]':{"2"}}
         r=validate_plan(p,{"1","2"},FakeProbe(hits))
-        self.assertEqual(r.found,{"1","2"})
-        self.assertEqual(r.selection,"OR")
-        self.assertNotIn("\nAND\n",r.query)
-        self.assertIn(" OR ",r.query)
-        self.assertTrue(all(x["Status"]=="OR fallback (selected)" for x in r.block_rows))
+        self.assertEqual(r.found,set())
+        self.assertEqual(r.selection,"AND")
+        self.assertEqual(r.status,"incomplete")
+        self.assertIn("\nAND\n",r.query)
 
     def test_related_reserve_can_restore_block_coverage(self):
         rows=[row("general knowledge")]+[row("concept"+str(i)) for i in range(39)]+[row("information subtest",1,"2")]
@@ -69,7 +68,7 @@ class TestClusterValidation(unittest.TestCase):
         r=validate_plan(p,{"1","2"},FakeProbe({'"general knowledge"[tiab]':{"1"}}))
         self.assertEqual(r.status,"incomplete")
         self.assertEqual(r.found,{"1"})
-        self.assertEqual(r.selection,"OR")
+        self.assertEqual(r.selection,"AND")
 
     def test_budget_reports_unverified_block_selection(self):
         p=build_plan([row("general knowledge"),row("Flynn effect")],[],None)
@@ -182,6 +181,41 @@ class TestClusterValidation(unittest.TestCase):
         self.assertIn("intelligence",{t.label for t in iq_groups[0].items})
         self.assertNotIn("Software",{t.label for t in iq_groups[0].items})
         self.assertNotIn("generational iq test",{t.label for t in iq_groups[0].items})
-        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.2"))
+        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.3"))
+    def test_ace_radicalization_question_preserves_two_facets(self):
+        q="How is the link between adverse childhood experiences (ACEs) and extremist radicalization explained in the existing literature, and what psychological processes are discussed as vulnerability factors for extremist radicalization?"
+        labels=["extremism","violent extremism","counter* violent extremism","extremist*",
+                "violent extremist*","extremist attitudes","extremist outcomes",
+                "extremist groups","extremist acts","extremist ideolog*","radicalization",
+                "radicalization process*","adverse childhood experiences","childhood experiences",
+                "adverse childhood","childhood","childhood adversity","violent radicalization",
+                "violent","radicalisation","radicalized","radicalized individuals",
+                "psychological","psychological vulnerabilities","abuse","violence","radical",
+                "radicalised","radicalised youth*","terrorist*","terrorist violence","youth*",
+                "adolescent*","experience*","militant extremist","militant*","mental health",
+                "psychopathological","adverse","trauma*"]
+        mesh=["Adverse Childhood Experiences","Violence","Adolescent Behavior","Mental Disorders","Mental Health"]
+        p=build_plan([row(x) for x in labels],[row(x) for x in mesh],question=q)
+        groups=[g for g in p.groups if g.required]
+        self.assertEqual(len(groups),2)
+        self.assertIn('"Adverse Childhood Experiences"[mh]',groups[0].clauses())
+        self.assertIn('"childhood adversity"[tiab]',groups[0].clauses())
+        self.assertIn('"radicalisation"[tiab]',groups[1].clauses())
+        self.assertIn('"extremist*"[tiab]',groups[1].clauses())
+        for g in groups:
+            self.assertNotIn('"violent"[tiab]',g.clauses())
+            self.assertNotIn('"childhood"[tiab]',g.clauses())
+            self.assertNotIn('"psychological"[tiab]',g.clauses())
+        hits={c:{"1"} for c in groups[0].clauses()}
+        hits.update({c:{"1","2"} for c in groups[1].clauses()})
+        r=validate_plan(p,{"1","2"},FakeProbe(hits))
+        self.assertEqual(r.selection,"AND")
+        self.assertEqual(r.status,"incomplete")
+        self.assertEqual(r.found,{"1"})
+        self.assertIn("\nAND\n",r.query)
+        self.assertNotIn('"Violence"[mh]',r.query)
+        self.assertNotIn('"extremist*"[tiab]',r.final_blocks[0])
+        self.assertNotIn('"Adverse Childhood Experiences"[mh]',r.final_blocks[1])
+
 if __name__=="__main__":
     unittest.main()
