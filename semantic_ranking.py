@@ -26,7 +26,7 @@ class EmbeddingError(RuntimeError):
     """Embedding model or its result could not be used safely."""
 
 
-def load_fastembed_model():
+def load_fastembed_model(model_name=MODEL_ID):
     """Lazy import so TF-IDF and TIAB→MeSH work without the model installed."""
     try:
         from fastembed import TextEmbedding
@@ -36,10 +36,10 @@ def load_fastembed_model():
             "select the TF-IDF mode."
         ) from exc
     try:
-        return TextEmbedding(model_name=MODEL_ID)
+        return TextEmbedding(model_name=model_name)
     except Exception as exc:
         raise EmbeddingError(
-            "Could not load the MiniLM sentence-embedding model. "
+            "Could not load the requested sentence-embedding model. "
             "The first run requires an internet connection to Hugging Face."
         ) from exc
 
