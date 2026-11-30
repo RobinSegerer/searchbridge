@@ -182,6 +182,6 @@ class TestClusterValidation(unittest.TestCase):
         self.assertIn("intelligence",{t.label for t in iq_groups[0].items})
         self.assertNotIn("Software",{t.label for t in iq_groups[0].items})
         self.assertNotIn("generational iq test",{t.label for t in iq_groups[0].items})
-        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.1"))
+        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.2"))
 if __name__=="__main__":
     unittest.main()
