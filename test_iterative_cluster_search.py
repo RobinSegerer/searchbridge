@@ -83,9 +83,9 @@ class TestIterations(unittest.TestCase):
         class ManyEncoder:
             def embed(self,labels,batch_size=32):
                 for x in labels:
-                    j=int(x.split()[-1])
+                    j=["sleep","depression","education","nutrition","exercise","memory","housing"].index(x)
                     yield tuple(float(i==j) for i in range(7))
-        rows=[row("distinct topic "+str(i)) for i in range(7)]
+        rows=[row(x) for x in ["sleep","depression","education","nutrition","exercise","memory","housing"]]
         sets={c:{"1","2"} for t in vocabulary(rows,"tiab") for c in t.clauses()}
         r=run_iterations(rows,[],{"1","2"},SetProbe(sets),ManyEncoder())
         self.assertEqual(r.status,"complete")
