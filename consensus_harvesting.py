@@ -9,7 +9,8 @@ from collections import Counter, defaultdict
 import requests
 import streamlit as st
 from server_secrets import secret, status
-from auto_query import suggest_concepts, group_text, select_terms, format_block, build_query
+from auto_query import suggest_concepts, group_text, select_terms, format_block, build_query, content_words, CHECKTAGS
+from seed_recall import PubMedProbe, Candidate, optimize
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
 
@@ -122,7 +123,7 @@ def mesh_match(papers, progress, email="", api_key=""):
         for i,p in enumerate(papers,1):
             title=p.get("title") or ""
             doi=doi_norm(p.get("doi"))
-            match={"Rank":i,"Title":title,"DOI":doi,"PMID":"","Status":"Not found"}
+            match={"Rank":i,"Title":title,"DOI":doi,"PMID":"","Status":"Not found","PubMed title":"","PubMed abstract":""}
             try:
                 probes=[]
                 if doi: probes.append((f'"{doi}"[aid]',"DOI"))
@@ -147,6 +148,8 @@ def mesh_match(papers, progress, email="", api_key=""):
                         break
                 if article is not None:
                     match["PMID"]=article.findtext(".//MedlineCitation/PMID","")
+                    match["PubMed title"]="".join(article.find(".//ArticleTitle").itertext()) if article.find(".//ArticleTitle") is not None else ""
+                    match["PubMed abstract"]=" ".join("".join(x.itertext()) for x in article.findall(".//Abstract/AbstractText"))
                     descriptors=article.findall(".//MeshHeading/DescriptorName")
                     match["Status"]="Matched via "+mode if descriptors else "Matched; no MeSH"
                     if descriptors:
@@ -194,7 +197,7 @@ def render():
                 st.session_state["consensus_corpus"]=(query,papers,calls)
                 st.session_state.pop("consensus_mesh",None)
                 st.session_state.pop("consensus_focus",None)
-                for k in ("consensus_auto_concepts","consensus_auto_result","consensus_auto_editor","consensus_auto_signature"):
+                for k in ("consensus_auto_concepts","consensus_auto_result","consensus_auto_editor","consensus_auto_signature","consensus_recall_result"):
                     st.session_state.pop(k,None)
                 if papers and auto_mesh:
                     with st.spinner("Matching Consensus seeds against PubMed…"):
@@ -235,6 +238,7 @@ def render():
         bar=st.progress(0.0)
         try:
             st.session_state["consensus_mesh"]=mesh_match(papers,bar.progress,email,secret("NCBI_API_KEY"))
+            st.session_state.pop("consensus_recall_result",None)
         finally:
             bar.empty()
     mesh=[]
@@ -247,7 +251,8 @@ def render():
             st.dataframe(matches,use_container_width=True)
         download("Export MeSH ranking",mesh,"consensus_mesh.csv")
         download("Export matching audit",matches,"consensus_matches.csv")
-    render_auto(q,papers,weight,min_df,st.session_state.get("consensus_mesh",([],[],0))[0])
+    raw_mesh, raw_matches, _ = st.session_state.get("consensus_mesh",([],[],0))
+    render_auto(q,papers,weight,min_df,raw_mesh,raw_matches)
     st.markdown("#### Manual PubMed query builder")
     count=st.number_input("Number of concept blocks",1,6,2,key="consensus_block_count")
     blocks=[]
@@ -273,7 +278,7 @@ def render():
     st.caption("Ranking uses log term frequency, smoothed corpus IDF and adjustable title weight. Semantic ranking uses local MiniLM cosine similarity; hybrid ranking uses weighted reciprocal rank fusion (RRF). No additional API key. The automatic builder additionally groups English lemmas and compresses observed inflections. Validate both drafts against known relevant studies.")
 
 
-def render_auto(question,papers,title_weight,min_df,mesh):
+def render_auto(question,papers,title_weight,min_df,mesh,matches):
     st.markdown("#### Automatic compact search strategy")
     st.caption("Observed title/abstract terms and assigned MeSH only. Suggested concept boundaries and semantic relevance are heuristic, not eligibility decisions.")
     labels=st.text_area("Concept blocks (one per line; edit the automatic suggestions)",
@@ -327,6 +332,7 @@ def render_auto(question,papers,title_weight,min_df,mesh):
         st.session_state["consensus_auto_result"]=(blocks,details)
         st.session_state["consensus_auto_signature"]=sig
         st.session_state.pop("consensus_auto_editor",None)
+        st.session_state.pop("consensus_recall_result",None)
     blocks,details=st.session_state["consensus_auto_result"]
     if details:
         with st.expander("Audit: selected terms, original variants and seed-paper ranks",expanded=False):
@@ -339,3 +345,114 @@ def render_auto(question,papers,title_weight,min_df,mesh):
     draft=st.text_area("Editable PubMed draft (OR within blocks; AND between blocks)",value=query,key="consensus_auto_editor",height=240)
     st.download_button("Download compact PubMed query",draft,"consensus_auto_query.txt",key="consensus_auto_download")
     st.caption("Truncation is limited to observed regular inflections with a sufficiently long shared prefix. MeSH descriptors remain exact and explode by default. Verify recall with known relevant papers and inspect PubMed Search Details.")
+
+    render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,use_semantic)
+
+
+def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,use_semantic):
+    st.markdown("#### Iterative PubMed seed-recall calibration")
+    st.caption("Goal: 100% of the distinct, verified PubMed seed PMIDs, with as few additional hits and terms as possible. The PMID filter is used for measurement only, never in the exported search strategy.")
+    valid=[m for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))]
+    target={str(m["PMID"]) for m in valid}
+    unresolved=[m for m in matches if not m.get("PMID")]
+    if not target:
+        st.info("Match the Consensus seeds in PubMed first; no verified target set is available.")
+        return
+    st.write(f"{len(target)} distinct verified PMIDs out of {len(papers)} Consensus seeds.")
+    if unresolved:
+        st.caption(f"{len(unresolved)} seeds without verified PMIDs are not in the denominator. Not found does not prove absence from PubMed.")
+        if any(str(m.get("Status","")).startswith(("Lookup error","Ambiguous")) for m in unresolved):
+            st.warning("Some matches are ambiguous or failed. Retry matching or verify them manually; even 100% recall of the verified set will not resolve those records.")
+    st.caption("Calibration starts from the automatically generated concept blocks above, not manually edited query text. All original concepts remain mandatory. Rare observed synonyms (including single-paper terms) can be added when necessary.")
+    budget=st.number_input("Maximum PubMed requests per calibration run",30,1200,240,30,key="consensus_recall_budget")
+    run=st.button("Test and iteratively optimize in PubMed",type="primary",key="consensus_recall_run")
+    if run:
+        # Use PubMed's actual title/abstract when available, preserving the
+        # original Consensus rank for source tracing; otherwise retain seed text.
+        corpus=[dict(p) for p in papers]
+        rank_to_pmid={}
+        for m in valid:
+            rank=int(m["Rank"])
+            rank_to_pmid[rank]=str(m["PMID"])
+            if 1<=rank<=len(corpus):
+                for field,label in (("title","PubMed title"),("abstract","PubMed abstract")):
+                    if m.get(label):
+                        corpus[rank-1][field]=m[label]
+        bar=st.progress(0.0,text="Preparing topical candidates")
+        probe=PubMedProbe(email=secret("NCBI_EMAIL"),api_key=secret("NCBI_API_KEY"),budget=int(budget),
+                          progress=lambda n,max_n:bar.progress(n/max_n,text=f"PubMed ESearch request {n}/{max_n}"))
+        try:
+            # Probe the baseline before ranking thousands of terms unnecessarily.
+            initial=probe.matching(query,target)
+            pools=[]
+            if initial!=target:
+                text_pool=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
+                text_pool=[r for r in text_pool if any(int(x) in rank_to_pmid for x in r["Consensus ranks"].split(",") if x.strip().isdigit())]
+                mesh_pool=sorted((dict(r, **{"Recall score":r["Documents"]+.5*r.get("Major topic",0)}) for r in mesh),key=lambda r:-r["Recall score"])
+                for concept in concepts:
+                    anchor=content_words(concept)
+                    ranked=apply_ranking(text_pool,concept,"Hybrid",.8,"Score","TF-IDF rank") if use_semantic else text_pool
+                    ranked_mesh=apply_ranking(mesh_pool,concept,"Hybrid",.8,"Recall score","Frequency rank") if use_semantic else mesh_pool
+                    # Lexical overlap or local semantic relevance; generic check
+                    # tags are not allowed without an explicit matching concept.
+                    pool=[]
+                    for rows,is_mesh in ((ranked,False),(ranked_mesh,True)):
+                        for r in rows:
+                            overlap=bool(anchor & content_words(r["Term"]))
+                            similarity=r.get("Semantic similarity")
+                            if not overlap and not (isinstance(similarity,(int,float)) and similarity>=.48):
+                                continue
+                            if is_mesh and r["Term"].lower() in CHECKTAGS and not overlap:
+                                continue
+                            ranks=frozenset(int(x) for x in str(r.get("Consensus ranks","")).split(",") if x.strip().isdigit())
+                            for term in ([r["Term"]] if is_mesh else r.get("Patterns",[r["Term"]])):
+                                if '"' not in term:
+                                    pool.append(Candidate(f'"{term}"[{"mh" if is_mesh else "tiab"}]',ranks))
+                    pools.append(list(dict.fromkeys(pool)))
+            else:
+                pools=[[] for _ in concepts]
+            # The generated blocks contain only quoted term clauses; the
+            # internal OR delimiters never include user-edited Boolean syntax.
+            parsed=[b[1:-1].split(" OR ") for b in blocks]
+            result=optimize(parsed,pools,target,probe,rank_to_pmid)
+            st.session_state["consensus_recall_result"]=result
+        except (RuntimeError,ValueError) as exc:
+            st.session_state.pop("consensus_recall_result",None)
+            st.error("Calibration failed: "+str(exc))
+        finally:
+            probe.close()
+            bar.empty()
+    result=st.session_state.get("consensus_recall_result")
+    if result is None or result.target!=frozenset(target):
+        return
+    n=len(target)
+    c1,c2,c3=st.columns(3)
+    c1.metric("Seed recall · initial",f"{len(result.baseline_found)}/{n} ({100*len(result.baseline_found)/n:.1f}%)" if result.history else "Not verified")
+    c2.metric("Seed recall · calibrated",f"{len(result.found)}/{n} ({100*len(result.found)/n:.1f}%)" if result.history else "Not verified")
+    c3.metric("Total PubMed hits",f"{result.total:,}" if result.total is not None else "Not verified",
+              delta=f"{result.total-result.baseline_total:+,}" if result.total is not None and result.baseline_total is not None else None,delta_color="off")
+    if result.status=="complete":
+        st.success("100% of the verified seed PMIDs recovered. Calibration stopped.")
+    else:
+        st.warning("100% seed recall not demonstrated. "+result.message)
+    st.caption(f"{result.calls} ESearch requests; {max(0,len(result.history)-1)} accepted query expansions. No concept was removed. This is calibration on the same seeds, not independent sensitivity validation.")
+    if result.history:
+        with st.expander("Iteration history and query changes",expanded=True):
+            st.dataframe(result.history,use_container_width=True)
+            download("Export iteration history",result.history,"consensus_recall_iterations.csv")
+        audit=[]
+        for m in matches:
+            pmid=str(m.get("PMID",""))
+            audit.append({"Consensus rank":m["Rank"],"Title":m["Title"],"DOI":m["DOI"],"PMID":pmid,
+                          "Match status":m["Status"],"Initial retrieval":("Found" if pmid in result.baseline_found else "Missing") if pmid in target else "Not verified",
+                          "Final retrieval":("Found" if pmid in result.found else "Missing") if pmid in target else "Not verified",
+                          "Blocking concepts":", ".join(concepts[i] for i,b in enumerate(result.block_coverage) if pmid in target and pmid not in b)})
+        with st.expander("Per-paper recall audit",expanded=result.status!="complete"):
+            st.dataframe(audit,use_container_width=True)
+            download("Export per-paper recall audit",audit,"consensus_recall_papers.csv")
+        st.code(result.query,language="text")
+        st.download_button("Download calibrated PubMed search",result.query,"consensus_calibrated_query.txt",key="consensus_recall_download")
+    if result.warnings:
+        with st.expander("PubMed query warnings (inspect before use)"):
+            st.dataframe(result.warnings,use_container_width=True)
+            download("Export PubMed warnings",result.warnings,"consensus_recall_warnings.csv")
