@@ -11,6 +11,8 @@ on:
       - review_core.py
       - consensus_harvesting.py
       - auto_query.py
+      - cluster_search.py
+      - seed_recall.py
       - server_secrets.py
       - requirements.txt
 
@@ -136,15 +138,17 @@ jobs:
                 {"Term":"Sleep","Documents":2,"Major topic":2,"% indexed":100,"Consensus ranks":"1, 2"}]
           def mock_rank(rows,*args,**kwargs):
               return rows
-          def mock_optimize(blocks,candidates,target,probe,rank_to_pmid,refine=False):
-              assert refine and len(blocks)>=2
+          def mock_optimize(groups,target,probe,previous=None):
+              assert groups
+              from cluster_search import clauses
+              blocks=[[clauses(g)[0][0]] for g in groups[:2]]
               q="\nAND\n".join("("+ " OR ".join(b)+")" for b in blocks)
               return Result(query=q,baseline_found=frozenset(target),found=frozenset(target),
                             baseline_total=100,total=20,target=frozenset(target),status="complete",
                             precision_status="finished",history=[{"Step":0,"Query":q}],calls=2)
           result.session_state["consensus_corpus"]=("What is the association between sleep quality and depression?",seeds,1)
           result.session_state["consensus_mesh"]=(mesh,matches,2)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"optimize",mock_optimize), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"optimize_clusters",mock_optimize), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               assert not result.exception, "Consensus overview failed"
               assert {"Seed papers","Title / abstract terms","MeSH terms"} <= {t.label for t in result.tabs}
@@ -158,26 +162,16 @@ jobs:
               assert result.session_state["consensus_recall_result"].total==20
               assert result.session_state["consensus_recall_result"].status=="complete"
           print("Consensus three result tabs and single-click optimization verified")
-          # Button must stay visible when automatic concept detection is incomplete.
-          result.session_state["consensus_simple_concepts"]="Depression"
-          with patch.object(ch,"apply_ranking",mock_rank):
-              result.run(timeout=100)
-              assert not result.exception
-              assert result.button(key="consensus_auto_generate").label=="Generate optimized PubMed search string"
-              result.button(key="consensus_auto_generate").click()
-              result.run(timeout=100)
-              assert not result.exception
-              assert any("two distinct search dimensions" in e.value for e in result.error)
           # No verified PMIDs must not hide the button either.
-          result.session_state["consensus_simple_concepts"]="Sleep quality\nDepression"
           result.session_state["consensus_mesh"]=([],[dict(m,PMID="",Status="Not found") for m in matches],0)
           result.session_state["consensus_overview"]=([],[])
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"mesh_match",return_value=(mesh,matches,2)), patch.object(ch,"optimize",mock_optimize), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"mesh_match",return_value=(mesh,matches,2)), patch.object(ch,"optimize_clusters",mock_optimize), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               assert not result.exception
               result.button(key="consensus_auto_generate").click()
               result.run(timeout=100)
               assert not result.exception
               assert result.session_state["consensus_recall_result"].status=="complete"
+          assert not any("Concepts (one per line)" in str(x.label) for x in result.text_area)
           print("Consensus action remains visible and retries missing PubMed matches")
           PY
