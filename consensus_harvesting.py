@@ -192,8 +192,8 @@ def _display_value(value):
 
 
 def render():
-    st.subheader("Consensus Term Harvesting")
-    st.caption("Find seed papers, harvest their vocabulary and generate a compact, PubMed-tested search strategy.")
+    st.subheader("Consensus-Assisted Search & Term Harvesting")
+    st.caption("Find seed papers, rank their vocabulary and generate a concept-based PubMed search with a hard limit of 7,500 hits.")
     with st.form("consensus_seed"):
         query=st.text_area("Research question",height=90)
         key=secret("CONSENSUS_API_KEY")
@@ -230,15 +230,25 @@ def render():
         finally:
             bar.empty()
     mesh,matches,indexed=st.session_state["consensus_mesh"]
-    if "consensus_overview" not in st.session_state:
-        grouped=group_text(rank_terms(papers,"Title + abstract",2.0,1))
-        frequent=[r for r in grouped if r["Documents"]>=min(2,len(papers))]
-        text_rows=apply_ranking(frequent or grouped,q,"Hybrid",.6,"Score","TF-IDF rank")
-        if frequent:
-            # Keep rare observed vocabulary available for missing-seed recovery.
-            text_rows += [r for r in grouped if r["Documents"]<min(2,len(papers))]
-        mesh_rows=apply_ranking(mesh,q,"Hybrid",.6,"Documents","Frequency rank")
+    with st.expander("Term ranking",expanded=True):
+        mode=st.selectbox("Ranking method",["Hybrid","Semantic","Statistical"],key="consensus_rank_method")
+        weight=st.slider("Semantic weight (hybrid ranking)",0.0,1.0,0.6,0.05,key="consensus_rank_weight",disabled=mode!="Hybrid")
+        st.caption("Hybrid = weighted reciprocal rank fusion of semantic similarity and TF-IDF (TIAB) or document frequency (MeSH). All available terms, including rare ones, are retained.")
+    rank_sig=(CLUSTER_ENGINE_VERSION,q,mode,weight,tuple((str(m.get("PMID","")),m.get("Rank")) for m in matches))
+    if st.session_state.get("consensus_rank_signature")!=rank_sig or "consensus_overview" not in st.session_state:
+        corpus=[dict(p) for p in papers]
+        for m in matches:
+            ix=int(m["Rank"])-1
+            if 0<=ix<len(corpus):
+                for field,label in (("title","PubMed title"),("abstract","PubMed abstract")):
+                    if m.get(label):
+                        corpus[ix][field]=m[label]
+        grouped=group_text(rank_terms(corpus,"Title + abstract",2.0,1))
+        text_rows=apply_ranking(grouped,q,mode,weight,"Score","TF-IDF rank")
+        mesh_rows=apply_ranking(mesh,q,mode,weight,"Documents","Frequency rank")
         st.session_state["consensus_overview"]=(text_rows,mesh_rows)
+        st.session_state["consensus_rank_signature"]=rank_sig
+        st.session_state.pop("consensus_auto_signature",None)
     text_rows,mesh_rows=st.session_state["consensus_overview"]
     by_rank={m["Rank"]:m for m in matches}
     records=[]
@@ -261,18 +271,24 @@ def render():
         st.dataframe(records,hide_index=True,use_container_width=True,height=320)
         download("Download seed papers",records,"consensus_seeds.csv")
     with text_tab:
-        view=[{"Term":r["Term"],"Word variants":", ".join(r.get("Variants",[r["Term"]])),
+        if mode!="Statistical" and text_rows and not any(isinstance(r.get("Semantic similarity"),(int,float)) for r in text_rows):
+            st.warning("Semantic ranking unavailable: statistical fallback is active.")
+        view=[{"Rank":i,"Term":r["Term"],"Word variants":", ".join(r.get("Variants",[r["Term"]])),
                "Search forms":", ".join(r.get("Patterns",[r["Term"]])),
-               "Documents":r["Documents"],"Score":r["Score"],
-               "Consensus ranks":r["Consensus ranks"]} for r in text_rows]
+               "Documents":r["Documents"],"TF-IDF":r["Score"],"TF-IDF rank":r.get("TF-IDF rank"),
+               "Semantic similarity":r.get("Semantic similarity"),"Semantic rank":r.get("Semantic rank"),"Hybrid RRF":r.get("Hybrid RRF"),
+               "Consensus ranks":r["Consensus ranks"]} for i,r in enumerate(text_rows,1)]
         st.dataframe(view,hide_index=True,use_container_width=True,height=320)
         st.caption(f"{len(view)} ranked term families; this ranking is the direct input to the search builder.")
         download("Download title / abstract terms",view,"consensus_terms.csv")
     with mesh_tab:
         if mesh_rows:
-            view=[{"MeSH term":r["Term"],"Documents":r["Documents"],
-                   "Major topic":r["Major topic"],"% indexed":r["% indexed"],
-                   "Consensus ranks":r["Consensus ranks"]} for r in mesh_rows]
+            if mode!="Statistical" and not any(isinstance(r.get("Semantic similarity"),(int,float)) for r in mesh_rows):
+                st.warning("Semantic ranking unavailable: frequency fallback is active.")
+            view=[{"Rank":i,"MeSH term":r["Term"],"Documents":r["Documents"],
+                   "Major topic":r["Major topic"],"% indexed":r["% indexed"],"Frequency rank":r.get("Frequency rank"),
+                   "Semantic similarity":r.get("Semantic similarity"),"Semantic rank":r.get("Semantic rank"),"Hybrid RRF":r.get("Hybrid RRF"),
+                   "Consensus ranks":r["Consensus ranks"]} for i,r in enumerate(mesh_rows,1)]
             st.dataframe(view,hide_index=True,use_container_width=True,height=320)
             download("Download MeSH terms",view,"consensus_mesh.csv")
         else:
@@ -283,7 +299,7 @@ def render():
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Search engine: "+CLUSTER_ENGINE_VERSION)
-    st.caption("Cluster ranked TIAB and MeSH terms; preserve explicitly stated relationship concepts, and validate the AND strategy in PubMed without a global OR fallback.")
+    st.caption("Cluster ranked TIAB and MeSH terms, preserve separate concepts, and search for the broadest nonredundant strategy within 7,500 PubMed hits. Seed recall is maximized within this hard limit.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
     sig=(CLUSTER_ENGINE_VERSION,question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
@@ -332,7 +348,13 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
     a,b,c=st.columns(3)
     a.metric("Candidate clusters AND · seeds",f"{len(result.initial_found)}/{len(target)}" if target and result.initial_verified else "Not verified")
     b.metric("Final seed recall",f"{len(result.found)}/{len(target)} ({100*len(result.found)/len(target):.1f}%)" if result.verified and target else "Not verified")
-    c.metric("Final PubMed hits",f"{result.total:,}" if result.total is not None else "Not verified")
+    c.metric("Final PubMed hits",f"{result.total:,} / 7,500" if result.total is not None else "Not verified")
+    if result.cap_status=="verified":
+        st.caption("Hit cap verified using unrestricted PubMed ESearch counts.")
+    else:
+        st.warning("No compliant search strategy verified within 7,500 hits. No final query exported.")
+    if result.cap_message:
+        st.info(result.cap_message)
     if result.verified and result.found==target:
         if result.selection=="AND":
             st.success(f"All {len(target)} verified seeds retrieved. {len(result.selected)} block(s) can be used together without losing any of these seeds.")
@@ -361,14 +383,21 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         st.dataframe(rows.style.apply(highlight,axis=1),hide_index=True,use_container_width=True,
                      column_config={"Query":st.column_config.TextColumn("OR block",width="large")})
         download("Download all blocks and seed coverage",result.block_rows,"consensus_cluster_coverage.csv")
-    if result.query:
-        st.markdown("#### Final search string" if result.status=="complete" and result.selection=="AND" else "#### Incomplete / unverified search draft")
+    if result.query and result.cap_status=="verified":
+        st.markdown("#### Final search string" if result.status=="complete" and result.selection=="AND" else "#### Within-cap search draft")
         if result.selection=="AND":
-            st.caption("Explicit relationship concepts remain AND-connected even when some seeds are missing. Other questions use validated concept blocks. Redundant TIAB clauses are removed only after live PubMed checks; MeSH is preserved.")
+            st.caption("Concepts remain separate. The search is optimized for seed recall and vocabulary breadth within the hit cap. Any cap-related omissions are visible in the cluster audit; redundancy removal requires live PubMed checks.")
         if "[mh]" not in result.query:
             st.warning("No assigned MeSH is present in the selected strategy. MeSH-containing blocks that exclude seeds are not forced into the AND query.")
         st.code(result.query,language="text")
         st.download_button("Download PubMed search string",result.query,"consensus_cluster_query.txt",key="consensus_recall_download")
+    if result.cap_history:
+        with st.expander("Hit-cap optimization audit"):
+            st.dataframe(result.cap_history,hide_index=True,use_container_width=True)
+            download("Download hit-cap audit",result.cap_history,"consensus_hit_cap.csv")
+            if result.over_cap_query:
+                st.caption(f"Original rejected candidate: {result.over_cap_total:,} hits" if result.over_cap_total is not None else "Original unverified candidate")
+                st.code(result.over_cap_query,language="text")
     if result.redundancy_rows:
         st.caption(f"{len(result.redundancy_rows)} redundant TIAB clauses removed; original PubMed hit count and seed IDs retained.")
         with st.expander("Verified redundancy cleanup"):
