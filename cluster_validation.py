@@ -8,6 +8,8 @@ from semantic_ranking import _unit
 from concept_similarity import (similarity as affinity, strong_link, conflicts,
                                 mesh_supported, normalized, role)
 
+CLUSTER_ENGINE_VERSION = "3.1 — constrained concept merge"
+
 @dataclass
 class Vocabulary:
     label: str
@@ -211,7 +213,26 @@ def build_plan(text_rows,mesh_rows,encoder=None,mesh_metadata=None):
         g.eligible=False
         groups.append(g)
     groups.sort(key=lambda g:(not g.eligible,min((t.rank for t in g.items if t.kind=="tiab"),default=10000),g.label))
+    check_concept_integrity(groups)
     return Plan(groups,reserve,mode,notes=notes)
+
+def check_concept_integrity(groups):
+    """Reject an AND strategy that splits explicit must-link concepts."""
+    eligible=[g for g in groups if g.eligible]
+    for i,a in enumerate(eligible):
+        for b in eligible[i+1:]:
+            if not _conflict(a.items,b.items) and any(strong_link(x,y) for x in a.items for y in b.items):
+                raise ValueError(f"Concept integrity check failed: {a.label!r} and {b.label!r} contain equivalent terms. Regenerate the clusters.")
+    for g in eligible:
+        if any(conflicts(x,y) for i,x in enumerate(g.items) for y in g.items[i+1:]):
+            raise ValueError(f"Concept integrity check failed: {g.label!r} mixes incompatible facets.")
+        anchors=[t for t in g.items if t.kind=="tiab"]
+        if not anchors:
+            raise ValueError(f"Concept integrity check failed: {g.label!r} has no TIAB anchor.")
+        for t in g.items:
+            if t.kind=="mh" and not any(mesh_supported(t,a) for a in anchors):
+                raise ValueError(f"Concept integrity check failed: unsupported MeSH {t.label!r} in {g.label!r}.")
+
 
 def validate_plan(plan,pmids,probe,rank_to_pmid=None):
     """All seed-covering blocks are AND-compatible by set intersection.
@@ -326,6 +347,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                     missing=target-recovered
             complete=[i for i in eligible_indices() if coverage[i]==target]
         if complete:
+            check_concept_integrity([groups[i] for i in complete])
             out.selection="AND"
             out.selected=complete
             test_final(query_for([groups[i].clauses() for i in complete]))
@@ -362,7 +384,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             out.diagnostic_status=diag.status
             if diag.status=="partial":
                 out.message+=" Term necessity checks incomplete: "+diag.message
-    except (BudgetReached,SearchError) as exc:
+    except (BudgetReached,SearchError,ValueError) as exc:
         out.status="partial"
         out.message=str(exc)
         # Retain a previously verified initial query rather than report a
