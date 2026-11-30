@@ -72,9 +72,14 @@ def assign_facets(terms,labels,encoder=None):
             sim=_dot(t.vector,vectors[i]) if vectors and t.vector else 0.
             score=(.82+.16*len(overlap)/max(1,len(w)) if direct else sim)
             # Purely semantic assignment is deliberately demanding.
-            if not direct and (sim<.66 or t.kind=="mh"):
+            if not direct and (sim<.70 or t.kind=="mh"):
                 score=0.
             scores.append((score,i,direct))
+        # An explicit lexical or thesaurus match outweighs embedding-only
+        # proximity to another concept, e.g. a frequent co-mentioned outcome.
+        direct_scores=[x for x in scores if x[2]]
+        if direct_scores:
+            scores=direct_scores
         scores.sort(reverse=True)
         best,i,direct=scores[0]
         if not best or (len(scores)>1 and best-scores[1][0]<.08):
