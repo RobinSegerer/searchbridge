@@ -124,7 +124,8 @@ def components(a,b):
     x,y=normalized(a.label),normalized(b.label)
     sem=max(0.,_dot(a.vector,b.vector)) if a.vector and b.vector else 0.
     lex=_jaccard(x,y)
-    if _contain(x,y):
+    generic={"test","score","change","measure","process","effect","factor","risk","group","study","result","outcome","level","experience","behavior","behaviour"}
+    if _contain(x,y) and (x&y)-generic:
         lex=max(lex,.82)
     co=_jaccard(a.ranks,b.ranks) if a.ranks and b.ranks else 0.
     controlled=0.
