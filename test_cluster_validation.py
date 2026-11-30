@@ -136,5 +136,17 @@ class TestClusterValidation(unittest.TestCase):
         software=next(g for g in p.groups if any(t.label=="Software" for t in g.items))
         self.assertFalse(software.eligible)
 
+    def test_recover_temporal_cluster_even_if_iq_already_complete(self):
+        rows=[row("iq"),row("Flynn effect")]+[row("concept"+str(i)) for i in range(38)]+[row("secular trends",1,"2")]
+        p=build_plan(rows,[],Encoder())
+        hits={'"iq"[tiab]':{"1","2"},'"Flynn effect"[tiab]':{"1"},'"secular trends"[tiab]':{"2"}}
+        r=validate_plan(p,{"1","2"},FakeProbe(hits),{1:"1",2:"2"})
+        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.selection,"AND")
+        self.assertIn('"iq"[tiab]',r.query)
+        self.assertIn('"Flynn effect"[tiab]',r.query)
+        self.assertIn('"secular trends"[tiab]',r.query)
+        self.assertEqual(len(r.selected),2)
+
 if __name__=="__main__":
     unittest.main()
