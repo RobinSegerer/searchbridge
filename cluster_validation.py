@@ -10,8 +10,9 @@ from concept_similarity import (similarity as affinity, strong_link, conflicts,
 
 from query_redundancy import simplify
 from question_facets import parse_facets, assign_facets
+from capped_search import HIT_CAP, Candidate as CappedCandidate, select_capped
 
-CLUSTER_ENGINE_VERSION = "3.3 — question-aware concept preservation"
+CLUSTER_ENGINE_VERSION = "3.4 — capped hybrid search"
 
 @dataclass
 class Vocabulary:
@@ -75,6 +76,11 @@ class Validation:
     redundancy_message: str = ""
     original_final_query: str = ""
     final_blocks: list = field(default_factory=list)
+    cap_status: str = "not_verified"
+    cap_message: str = ""
+    cap_history: list = field(default_factory=list)
+    over_cap_query: str = ""
+    over_cap_total: int | None = None
 
 def vocabulary(rows,kind):
     out=[]
@@ -344,11 +350,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
         for i in range(len(groups)):
             test_block(i)
         if not target:
-            out.query=out.initial_query
-            out.total=probe.count(out.query)
-            out.status="unverified"
-            out.message="No verified PubMed seed IDs. No block can be certified as sufficient."
-            return out
+            out.message="No verified PubMed seed IDs. Only the hit cap, not recall, can be checked."
         complete=[i for i in eligible_indices() if coverage[i]==target]
         # Try to restore incomplete substantive blocks even when one
         # other concept already covers all seeds. Otherwise a broad IQ block
@@ -401,7 +403,14 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                     recovered=frozenset().union(*coverage.values())
                     missing=target-recovered
             complete=[i for i in eligible_indices() if coverage[i]==target]
-        if required:
+        if not target:
+            out.selection="AND"
+            out.selected=required or eligible_indices()
+            if not out.selected:
+                out.status="unverified"
+                return out
+            test_final(query_for([groups[i].clauses() for i in out.selected]))
+        elif required:
             out.selection="AND"
             out.selected=required
             test_final(query_for([groups[i].clauses() for i in required]))
@@ -430,45 +439,68 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             out.selected=sorted(best)
             test_final(query_for([groups[i].clauses() for i in out.selected]))
             out.message="No independently full-coverage block. Best available concept blocks shown as an incomplete draft; unrelated terms were not OR-linked."
-        out.status="complete" if out.found==target else "incomplete"
+        # A full seed match is not a stopping criterion unless the
+        # unrestricted PubMed hit count is also within the hard cap.
+        initial=CappedCandidate(tuple(out.selected),
+            tuple(tuple(groups[i].clauses()) for i in out.selected),out.total,out.found)
+        capped=select_capped(groups,out.selected,target,probe,coverage,initial=initial,required=required)
+        out.cap_history=capped.history
+        out.cap_message=capped.message
+        if capped.best is None:
+            out.over_cap_query=out.query
+            out.over_cap_total=out.total
+            out.query=""
+            out.total=None
+            out.verified=False
+            out.selected=[]
+            out.found=frozenset()
+            out.selection="no within-cap strategy"
+            out.status="incomplete" if target else "unverified"
+            out.cap_status="not_met"
+            return out
+        best=capped.best
+        if out.total>HIT_CAP:
+            out.over_cap_query=out.query
+            out.over_cap_total=out.total
+        out.query,out.total,out.found=best.query,best.total,best.found
+        out.selected=list(best.indices)
+        out.final_blocks=[list(b) for b in best.blocks]
+        out.verified=bool(target)
+        out.cap_status="verified"
+        out.status=("complete" if out.found==target else "incomplete") if target else "unverified"
         if out.status=="incomplete":
-            out.message+=" Some verified seeds remain missing after bounded expansion."
-        if out.verified and out.total is not None:
-            # Clean only structurally subsumed TIAB phrases, not seed-only
-            # redundancies; keep all original cluster membership for audit.
-            if out.selection=="AND":
-                blocks=[groups[i].clauses() for i in out.selected]
-                labels=[groups[i].label for i in out.selected]
-            else:
-                blocks=[list(dict.fromkeys(c for i in out.selected for c in groups[i].clauses()))]
-                labels=["OR fallback"]
+            out.message+=" Some verified seeds remain missing within the hit cap."
+        if out.total is not None:
+            blocks=[list(b) for b in out.final_blocks]
+            labels=[groups[i].label for i in out.selected]
             out.original_final_query=out.query
-            if out.selection=="AND":
+            if out.selection=="AND" and target:
                 cleanup=simplify(blocks,target,probe,out.found,out.total)
                 out.redundancy_rows=cleanup.rows
                 out.redundancy_status=cleanup.status
                 out.redundancy_message=cleanup.message
                 blocks=cleanup.blocks
-                # Each accepted change was tested against the full original
-                # count and exact seed set. No further requests required.
                 out.query=query_for(blocks)
             out.final_blocks=blocks
-            diag=diagnose(Draft(blocks,labels,[],plan.mode),target,probe)
-            out.term_rows=diag.terms
-            out.diagnostic_status=diag.status
-            if diag.status=="partial":
-                out.message+=" Term necessity checks incomplete: "+diag.message
+            if target:
+                diag=diagnose(Draft(blocks,labels,[],plan.mode),target,probe)
+                out.term_rows=diag.terms
+                out.diagnostic_status=diag.status
+                if diag.status=="partial":
+                    out.message+=" Term necessity checks incomplete: "+diag.message
     except (BudgetReached,SearchError,ValueError) as exc:
         out.status="partial"
         out.message=str(exc)
         # Retain a previously verified initial query rather than report a
         # nonexistent final strategy when validation is interrupted.
-        if not out.query and out.initial_verified:
-            out.query=out.initial_query
-            out.found=out.initial_found
-            out.verified=True
-            out.selection="unverified draft"
+        if out.cap_status!="verified":
+            out.over_cap_query=out.query or out.initial_query
+            out.over_cap_total=out.total
+            out.query=""
+            out.total=None
+            out.verified=False
             out.selected=[]
+            out.selection="unverified draft"
     finally:
         make_rows()
         out.calls=getattr(probe,"calls",0)
