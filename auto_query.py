@@ -27,7 +27,7 @@ def suggest_concepts(question):
     q = re.sub(r"^(?:what (?:is|are) (?:the )?|how (?:do|does|can) |does |do |can |is there (?:an? )?)", "", q, flags=re.I)
     q = re.sub(r"^(?:association|relationship|link|correlation) between\s+|^(?:effect|effects|impact|influence) of\s+", "", q, flags=re.I)
     # Relation markers and explicit population qualifiers, not arbitrary OR lists.
-    parts = re.split(r"\s+(?:associated with|related to|affect(?:s)?|influence(?:s)?|predict(?:s)?|impact(?:s)?|on|among|versus|vs\.?)\s+", q, flags=re.I)
+    parts = re.split(r"\s+(?:associated with|related to|affect(?:s)?|influence(?:s)?|predict(?:s)?|impact(?:s)?|correlat(?:e|es) with|improv(?:e|es)|reduc(?:e|es)|increas(?:e|es)|decreas(?:e|es)|prevent(?:s)?|on|among|versus|vs\.?)\s+", q, flags=re.I)
     if len(parts)==1 and re.search(r"\bbetween\b", question, re.I):
         parts = re.split(r"\s+and\s+", q, maxsplit=1, flags=re.I)
     if re.search(r"\bbetween\b", question, re.I) and parts:
