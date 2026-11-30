@@ -348,6 +348,7 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         st.caption(result.message)
     st.markdown("#### Concept blocks and seed coverage")
     if result.block_rows:
+        st.caption("Cluster vocabulary before final redundancy cleanup; all original terms remain available for review.")
         import pandas as pd
         rows=pd.DataFrame(result.block_rows)
         def highlight(row):
@@ -363,18 +364,28 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
     if result.query:
         st.markdown("#### Final search string" if result.selection=="AND" else "#### OR fallback / unverified draft")
         if result.selection=="AND":
-            st.caption("Only full-seed-coverage blocks are AND-connected. Every selected OR clause is retained.")
+            st.caption("Only full-seed-coverage blocks are AND-connected. Redundant TIAB clauses are removed only after live PubMed containment and full-query checks. MeSH is preserved.")
         if "[mh]" not in result.query:
             st.warning("No assigned MeSH is present in the selected strategy. MeSH-containing blocks that exclude seeds are not forced into the AND query.")
         st.code(result.query,language="text")
         st.download_button("Download PubMed search string",result.query,"consensus_cluster_query.txt",key="consensus_recall_download")
+    if result.redundancy_rows:
+        st.caption(f"{len(result.redundancy_rows)} redundant TIAB clauses removed; original PubMed hit count and seed IDs retained.")
+        with st.expander("Verified redundancy cleanup"):
+            st.dataframe(result.redundancy_rows,hide_index=True,use_container_width=True)
+            download("Download redundancy audit",result.redundancy_rows,"consensus_redundancy.csv")
+            st.caption("Selected query before cleanup")
+            st.code(result.original_final_query,language="text")
+    if result.redundancy_message:
+        st.info(result.redundancy_message)
     with st.expander("Initial query: candidate clusters AND"):
         st.code(result.initial_query,language="text")
     with st.expander("Cluster membership and vocabulary"):
+        retained_by_block={i:set(b) for i,b in zip(result.selected,result.final_blocks)} if result.selection=="AND" else {}
         membership=[{"Block":i+1,"Concept":g.label,"Term":t.label,"Type":t.kind.upper(),
                      "Harvest rank":t.rank,"Documents":t.docs,
                      "Search forms":" OR ".join(t.clauses()),
-                     "Selected":i in result.selected,"AND candidate":g.eligible,"Added during recovery":t.label in g.expanded}
+                     "Selected":i in result.selected,"Retained search forms":" OR ".join(c for c in t.clauses() if c in retained_by_block.get(i,set(t.clauses()))) if i in result.selected else "","AND candidate":g.eligible,"Added during recovery":t.label in g.expanded}
                     for i,g in enumerate(result.groups) for t in g.items]
         st.dataframe(membership,hide_index=True,use_container_width=True)
         download("Download cluster membership",membership,"consensus_cluster_membership.csv")
