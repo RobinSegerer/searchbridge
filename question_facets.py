@@ -58,6 +58,12 @@ def assign_facets(terms,labels,encoder=None):
             overlap=w&a
             # Exact topic phrases / acronym / distinctive lexical families.
             direct=bool(overlap-WEAK) or len(overlap)>=2
+            # Do not confuse an exposure with any childhood experience.
+            if {"adverse","childhood"}<=a:
+                direct=bool(overlap- WEAK) or ("childhood" in w and bool(w&{"adverse","abuse","trauma","maltreatment","neglect","victimization"}))
+                if not direct and w<={"childhood","experience","experiences"}:
+                    scores.append((0.,i,False))
+                    continue
             # Entry terms can provide lexical corroboration for MeSH.
             for entry in getattr(t,"entry_words",()):
                 e={_stem(x) for x in entry}
