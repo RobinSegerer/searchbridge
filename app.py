@@ -166,7 +166,7 @@ def cached_mesh_expansion(name: str, qualifier: str):
 
 translate_tab, pubmed_tab, ris_tab, harvest_tab, consensus_tab, pipeline_tab, help_tab = st.tabs([
     "Search String Translator", "PubMed Proximity Search",
-    "RIS Proximity Checker", "Term Harvesting", "Consensus Term Harvesting", "Review Pipeline", "Help",
+    "RIS Proximity Checker", "Term Harvesting", "Consensus Search & Harvesting", "Review Pipeline", "Help",
 ])
 
 with translate_tab:
