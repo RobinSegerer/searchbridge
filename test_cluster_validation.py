@@ -19,7 +19,7 @@ class TestClusterValidation(unittest.TestCase):
     def test_top40_and_mesh_assignment(self):
         rows=[row("general knowledge"),row("factual knowledge"),row("Flynn effect"),row("secular trends")]
         rows += [row("concept"+str(i)) for i in range(45)]
-        p=build_plan(rows,[row("Intelligence"),row("Humans")],Encoder())
+        p=build_plan(rows,[row("Intelligence"),row("Humans")],Encoder(),mesh_metadata={"Intelligence":{"scope":"general knowledge"}})
         self.assertEqual(sum(t.kind=="tiab" for g in p.groups for t in g.items),40)
         self.assertEqual(len([t for t in p.reserve if t.kind=="tiab"]),9)
         mixed=next(g for g in p.groups if any(t.label=="Intelligence" for t in g.items))
@@ -28,7 +28,7 @@ class TestClusterValidation(unittest.TestCase):
 
     def test_select_only_full_coverage_blocks(self):
         p=build_plan([row(x) for x in ["general knowledge","factual knowledge","Flynn effect","secular trends","education"]],
-                     [row("Intelligence")],Encoder())
+                     [row("Intelligence")],Encoder(),mesh_metadata={"Intelligence":{"scope":"general knowledge"}})
         hits={}
         for g in p.groups:
             for c in g.clauses():
@@ -85,6 +85,56 @@ class TestClusterValidation(unittest.TestCase):
         self.assertEqual(r.status,"unverified")
         self.assertFalse(r.verified)
         self.assertEqual(r.selected,[])
+
+    def test_reported_iq_split_is_merged_without_embeddings(self):
+        labels=["iq test*","iq test score*","iq score*","iq","iq points",
+                "mean iq","intelligence test*","intelligence test score*",
+                "intelligence","general intelligence","generational iq",
+                "iq gains","iq rise","secular trends","Flynn effect",
+                "iq decline","iq change","iq trends"]
+        p=build_plan([row(x) for x in labels],
+                     [row(x) for x in ["Intelligence","Intelligence Tests","Software","Capital Punishment"]])
+        iq=[g for g in p.groups if any(t.label=="iq" for t in g.items)][0]
+        self.assertIn("intelligence",{t.label for t in iq.items})
+        self.assertIn("Intelligence Tests",{t.label for t in iq.items})
+        self.assertNotIn("Flynn effect",{t.label for t in iq.items})
+        trends=[g for g in p.groups if any(t.label=="Flynn effect" for t in g.items)][0]
+        self.assertIn("iq decline",{t.label for t in trends.items})
+        self.assertIn("secular trends",{t.label for t in trends.items})
+        for label in ["Software","Capital Punishment"]:
+            g=next(g for g in p.groups if any(t.label==label for t in g.items))
+            self.assertFalse(g.eligible)
+        # Even a supplementary heading with full coverage must not be ANDed.
+        hits={c:{"1","2"} for g in p.groups for c in g.clauses()}
+        r=validate_plan(p,{"1","2"},FakeProbe(hits))
+        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.selection,"AND")
+        self.assertNotIn('"Software"[mh]',r.query)
+        self.assertNotIn('"Capital Punishment"[mh]',r.query)
+        self.assertIn('"iq"[tiab]',r.query)
+        self.assertIn('"intelligence"[tiab]',r.query)
+        self.assertEqual(len(r.selected),2)
+
+    def test_entry_term_bridges_dissimilar_embeddings(self):
+        class SplitEncoder:
+            def embed(self,labels,batch_size=32):
+                for i,label in enumerate(labels):
+                    yield (1.,0.,0.) if label=="heart attack" else (0.,1.,0.) if label=="myocardial infarction" else (0.,0.,1.)
+        p=build_plan([row("heart attack"),row("myocardial infarction")],
+                     [row("Myocardial Infarction")],SplitEncoder(),
+                     mesh_metadata={"Myocardial Infarction":{"entries":["Heart Attack","Myocardial Infarction"]}})
+        self.assertEqual(len(p.groups),1)
+        self.assertEqual(len(p.groups[0].items),3)
+
+    def test_cooccurrence_alone_does_not_assign_mesh(self):
+        class MisleadingEncoder:
+            def embed(self,labels,batch_size=32):
+                for _ in labels:
+                    yield (1.,0.)
+        p=build_plan([row("iq"),row("intelligence tests")],
+                     [row("Software")],MisleadingEncoder())
+        software=next(g for g in p.groups if any(t.label=="Software" for t in g.items))
+        self.assertFalse(software.eligible)
 
 if __name__=="__main__":
     unittest.main()
