@@ -15,7 +15,7 @@ ABBREVIATIONS={"iq":"intelligence quotient","adhd":"attention deficit hyperactiv
                "ptsd":"posttraumatic stress disorder","bmi":"body mass index",
                "asd":"autism spectrum disorder","ses":"socioeconomic status",
                "mdd":"major depressive disorder","ocd":"obsessive compulsive disorder"}
-TREND=re.compile(r"\b(?:flynn|secular|generational|cohort (?:effect|difference|trend)|time trend|historical change|birth cohort|(?:iq|intelligence|test score|score)\s+(?:gain|rise|decline|change|trend|increase|decrease)s?)\b",re.I)
+TREND=re.compile(r"\b(?:flynn|secular|generational|cohort (?:effect|difference|trend)s?|time trend|historical change|birth cohort|per decade|(?:iq|intelligence|test score|score)\s+(?:gain|rise|decline|change|trend|increase|decrease)s?)\b",re.I)
 INTELLIGENCE=re.compile(r"\b(?:iqs?|intelligence(?: quotient)?)\b",re.I)
 # A temporal modifier changes the search role, even if the construct word
 # is shared. A pure IQ measurement term should not absorb a Flynn term.
@@ -168,6 +168,11 @@ def mesh_supported(term,anchor):
     sem,lex,co,controlled=components(term,anchor)
     scope=getattr(term,"scope_vector",())
     scope_sim=max(0.,_dot(scope,anchor.vector)) if scope and anchor.vector else 0.
+    # A known construct or temporal facet requires direct lexical/controlled
+    # corroboration; embedding proximity of unrelated indexing terms is not
+    # sufficient, even if their scope notes and seed incidence coincide.
+    if role(anchor.label) and not role(term.label) and not (controlled>=.55 or lex>=.60):
+        return False
     return bool(controlled>=.55 or lex>=.60 or
                 (sem>=.73 and lex>=.20) or
                 (sem>=.77 and scope_sim>=.55 and co>=.20))
