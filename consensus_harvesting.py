@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 import requests
 import streamlit as st
-from server_secrets import secret, status
+from server_secrets import secret
 from auto_query import suggest_concepts, group_text, select_terms, format_block, build_query, content_words, CHECKTAGS
 from seed_recall import PubMedProbe, Candidate, optimize
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
@@ -426,6 +426,9 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
         finally:
             probe.close()
             bar.empty()
+        # Refresh the primary button label after the result has been saved.
+        if st.session_state.get("consensus_recall_result") is not None:
+            st.rerun()
     result=st.session_state.get("consensus_recall_result")
     if result is None or result.target!=frozenset(target):
         return
