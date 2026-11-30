@@ -17,6 +17,7 @@ on:
       - concept_similarity.py
       - query_redundancy.py
       - question_facets.py
+      - capped_search.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -165,6 +166,7 @@ jobs:
               assert not result.exception, "Consensus cluster generation failed"
               v=result.session_state["consensus_recall_result"]
               assert v.found=={"1","2"} and v.status=="complete"
+              assert v.cap_status=="verified" and v.total<=7500
               assert v.selection=="AND" and all(r["Status"]=="Required concept (selected)" for r in v.block_rows if r["Required concept"])
               assert '"Depression"[mh]' in v.query and '"depression"[tiab]' in v.query
           result.session_state["consensus_mesh"]=(mesh,[dict(m,PMID="",Status="Not found") for m in matches],0)
