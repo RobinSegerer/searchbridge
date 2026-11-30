@@ -315,14 +315,16 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         return
     st.caption("Clustering: "+plan.mode+". Similarity is not proof of synonymy; review the blocks before use.")
     a,b,c=st.columns(3)
-    a.metric("All clusters AND · seeds",f"{len(result.initial_found)}/{len(target)}" if target and result.initial_query else "Not verified")
+    a.metric("All clusters AND · seeds",f"{len(result.initial_found)}/{len(target)}" if target and result.initial_verified else "Not verified")
     b.metric("Final seed recall",f"{len(result.found)}/{len(target)} ({100*len(result.found)/len(target):.1f}%)" if result.verified and target else "Not verified")
     c.metric("Final PubMed hits",f"{result.total:,}" if result.total is not None else "Not verified")
     if result.verified and result.found==target:
         if result.selection=="AND":
             st.success(f"All {len(target)} verified seeds retrieved. {len(result.selected)} block(s) can be used together without losing any of these seeds.")
-        else:
+        elif result.selection=="OR":
             st.warning(f"All {len(target)} verified seeds retrieved by an OR fallback, not by an AND combination of independently covering concepts.")
+        else:
+            st.warning("The initial query retrieved all verified seeds, but block selection was interrupted.")
     elif result.verified:
         st.warning(f"{len(target-result.found)} verified seed papers are still missing. The strategy is incomplete.")
     else:
@@ -346,7 +348,7 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         st.markdown("#### Final search string" if result.selection=="AND" else "#### OR fallback / unverified draft")
         if result.selection=="AND":
             st.caption("Only full-seed-coverage blocks are AND-connected. Every selected OR clause is retained.")
-        if not any("[mh]" in c for i in result.selected for c in result.groups[i].clauses()):
+        if "[mh]" not in result.query:
             st.warning("No assigned MeSH is present in the selected strategy. MeSH-containing blocks that exclude seeds are not forced into the AND query.")
         st.code(result.query,language="text")
         st.download_button("Download PubMed search string",result.query,"consensus_cluster_query.txt",key="consensus_recall_download")
