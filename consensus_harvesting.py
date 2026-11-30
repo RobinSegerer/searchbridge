@@ -365,8 +365,15 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
             st.warning("Some matches are ambiguous or failed. Retry matching or verify them manually; even 100% recall of the verified set will not resolve those records.")
     st.caption("Calibration starts from the automatically generated concept blocks above, not manually edited query text. All original concepts remain mandatory. Rare observed synonyms (including single-paper terms) can be added when necessary.")
     budget=st.number_input("Maximum PubMed requests per calibration run",30,1200,240,30,key="consensus_recall_budget")
+    previous=st.session_state.get("consensus_recall_result")
+    can_resume=previous is not None and previous.target==frozenset(target) and previous.status in ("budget","error") and bool(previous.history)
     run=st.button("Test and iteratively optimize in PubMed",type="primary",key="consensus_recall_run")
-    if run:
+    resume=st.button("Continue from last verified strategy",key="consensus_recall_resume") if can_resume else False
+    if run or resume:
+        start_query=previous.query if resume else query
+        start_blocks=start_query.split("\nAND\n") if resume else blocks
+        if resume:
+            st.caption("Continuing from the last verified strategy; increase the request budget if the prior run stopped without an accepted change.")
         # Use PubMed's actual title/abstract when available, preserving the
         # original Consensus rank for source tracing; otherwise retain seed text.
         corpus=[dict(p) for p in papers]
@@ -383,7 +390,7 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
                           progress=lambda n,max_n:bar.progress(n/max_n,text=f"PubMed ESearch request {n}/{max_n}"))
         try:
             # Probe the baseline before ranking thousands of terms unnecessarily.
-            initial=probe.matching(query,target)
+            initial=probe.matching(start_query,target)
             pools=[]
             if initial!=target:
                 text_pool=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
@@ -413,11 +420,25 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
                 pools=[[] for _ in concepts]
             # The generated blocks contain only quoted term clauses; the
             # internal OR delimiters never include user-edited Boolean syntax.
-            parsed=[b[1:-1].split(" OR ") for b in blocks]
+            parsed=[b[1:-1].split(" OR ") for b in start_blocks]
             result=optimize(parsed,pools,target,probe,rank_to_pmid)
+            if resume and result.history:
+                if result.baseline_found!=previous.found:
+                    st.warning("PubMed coverage changed since the last run; the audit starts anew with the current live baseline.")
+                else:
+                    prior=list(previous.history)
+                    offset=len(prior)-1
+                    result.history=prior+[dict(h,Step=h["Step"]+offset) for h in result.history[1:]]
+                    result.baseline_found=previous.baseline_found
+                    result.baseline_total=previous.baseline_total
+                    result.calls+=previous.calls
+            elif resume and not result.history:
+                st.warning("Continuation could not verify the starting query; the previous audit is retained.")
+                result=previous
             st.session_state["consensus_recall_result"]=result
         except (RuntimeError,ValueError) as exc:
-            st.session_state.pop("consensus_recall_result",None)
+            if not resume:
+                st.session_state.pop("consensus_recall_result",None)
             st.error("Calibration failed: "+str(exc))
         finally:
             probe.close()
