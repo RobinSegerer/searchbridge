@@ -283,7 +283,7 @@ def render():
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Search engine: "+CLUSTER_ENGINE_VERSION)
-    st.caption("Cluster the top 40 ranked TIAB term families using hybrid similarity and concept constraints. Assign MeSH with thesaurus evidence, merge redundant concepts, and validate AND-compatible blocks in PubMed.")
+    st.caption("Cluster ranked TIAB and MeSH terms; preserve explicitly stated relationship concepts, and validate the AND strategy in PubMed without a global OR fallback.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
     sig=(CLUSTER_ENGINE_VERSION,question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
@@ -302,7 +302,7 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
                 encoder=None
             metadata,metadata_errors=_mesh_concept_metadata(tuple(r["Term"] for r in mesh_rows[:60])) if mesh_rows else ({},[])
             try:
-                plan=build_plan(text_rows,mesh_rows,encoder,mesh_metadata=metadata)
+                plan=build_plan(text_rows,mesh_rows,encoder,mesh_metadata=metadata,question=question)
             except ValueError as exc:
                 st.error(str(exc))
                 return
@@ -341,7 +341,7 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         else:
             st.warning("The initial query retrieved all verified seeds, but block selection was interrupted.")
     elif result.verified:
-        st.warning(f"{len(target-result.found)} verified seed papers are still missing. The strategy is incomplete.")
+        st.warning(f"{len(target-result.found)} verified seed papers are still missing. The strategy is incomplete; the required concept structure has not been discarded.")
     else:
         st.warning("No fully verified final strategy. Check PubMed matching and diagnostic status.")
     if result.message:
@@ -353,18 +353,18 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         rows=pd.DataFrame(result.block_rows)
         def highlight(row):
             status=row["Status"]
-            color=("#dcefe2" if status=="AND-compatible (selected)" else
+            color=("#dcefe2" if status in ("AND-compatible (selected)","Required concept (selected)") else
                    "#fff0cc" if status in ("OR fallback (selected)","Supplementary MeSH (OR fallback)") else
-                   "#e8e8e8" if status=="Supplementary MeSH (review)" else
+                   "#e8e8e8" if status=="Supplementary vocabulary (review)" else
                    "#f6dddd" if status=="Would exclude seeds" else "")
             return ["background-color: "+color+"; color: #202020" if color else "" for _ in row]
         st.dataframe(rows.style.apply(highlight,axis=1),hide_index=True,use_container_width=True,
                      column_config={"Query":st.column_config.TextColumn("OR block",width="large")})
         download("Download all blocks and seed coverage",result.block_rows,"consensus_cluster_coverage.csv")
     if result.query:
-        st.markdown("#### Final search string" if result.selection=="AND" else "#### OR fallback / unverified draft")
+        st.markdown("#### Final search string" if result.status=="complete" and result.selection=="AND" else "#### Incomplete / unverified search draft")
         if result.selection=="AND":
-            st.caption("Only full-seed-coverage blocks are AND-connected. Redundant TIAB clauses are removed only after live PubMed containment and full-query checks. MeSH is preserved.")
+            st.caption("Explicit relationship concepts remain AND-connected even when some seeds are missing. Other questions use validated concept blocks. Redundant TIAB clauses are removed only after live PubMed checks; MeSH is preserved.")
         if "[mh]" not in result.query:
             st.warning("No assigned MeSH is present in the selected strategy. MeSH-containing blocks that exclude seeds are not forced into the AND query.")
         st.code(result.query,language="text")
