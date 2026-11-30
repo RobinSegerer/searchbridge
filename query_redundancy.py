@@ -58,9 +58,9 @@ def simplify(blocks,target,probe,baseline_found,baseline_total,max_checks=60):
     original=[list(b) for b in blocks]
     out=Cleanup([list(b) for b in blocks])
     target=frozenset(target)
-    if not target or baseline_found!=target or baseline_total is None:
+    if not target or baseline_total is None or not set(baseline_found)<=target:
         out.status="skipped"
-        out.message="Cleanup requires a verified full-recall baseline."
+        out.message="Cleanup requires a verified baseline with a known hit count and seed set."
         return out
     baseline=query_for(original)
     if _warned(probe,baseline):
@@ -68,6 +68,7 @@ def simplify(blocks,target,probe,baseline_found,baseline_total,max_checks=60):
         out.message="Baseline has PubMed query warnings; redundancy cleanup skipped."
         return out
     checks=0
+    rejected=0
     try:
         for i,block in enumerate(original):
             # Shorter forms are considered as covers first; process broad
@@ -87,6 +88,7 @@ def simplify(blocks,target,probe,baseline_found,baseline_total,max_checks=60):
                     checks+=1
                     unique=probe.count(difference)
                     if unique!=0 or _warned(probe,difference):
+                        rejected+=1
                         continue
                     # Guard against an invalid/empty phrase yielding a
                     # misleading zero. Do not delete clauses with warnings.
@@ -119,6 +121,8 @@ def simplify(blocks,target,probe,baseline_found,baseline_total,max_checks=60):
     except (BudgetReached,SearchError) as exc:
         out.status="partial"
         out.message=str(exc)+" Unverified clauses retained."
+    if not out.message and not out.rows:
+        out.message=f"No verified redundant clauses removed ({checks} containment tests; {rejected} yielded unique records or warnings)."
     # Resolve chains in the audit to the final surviving covering term.
     mapping={(r["Block position"],r["Removed clause"]):r["Covered by"] for r in out.rows}
     for row in out.rows:
