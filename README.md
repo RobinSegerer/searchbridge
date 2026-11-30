@@ -26,6 +26,12 @@ In **Consensus Term Harvesting**, enter an English research question and retriev
 
 The new automatic builder suggests concept boundaries using a transparent question heuristic, which can be edited. It ranks observed 1–3 word terms from title and abstract, groups English inflections with Simplemma, counts distinct seed papers, and optionally applies local MiniLM hybrid reranking per concept. Only observed regular variants with a sufficiently long common prefix are consolidated into a wildcard; irregular forms remain explicit. MeSH is ranked by document coverage, major-topic weighting and optionally semantic relevance. Default limits are six text families and three MeSH headings per concept. The draft joins alternatives by OR and concepts by AND. It is editable, downloadable and accompanied by an audit of original terms and seed ranks.
 
+## Iterative PubMed seed-recall calibration
+
+After matching Consensus seeds to PubMed and generating an automatic draft, click **Test and iteratively optimize in PubMed**. The target is the distinct verified PMID set (including papers without MeSH). The tool uses ESearch POST to test the intersection of the search and that set, plus the unrestricted PubMed hit count. It does not download all hits. For each blocking AND concept, it tests observed topical terms, including terms occurring in only one seed and actual PubMed title/abstract text, and verified MeSH. OR expansions are accepted only if the block recovers additional seed PMIDs. Among the tested highest-gain alternatives it prefers greater overall seed recovery and fewer unrestricted hits. All concept blocks are retained; identifiers never enter the exported strategy.
+
+Calibration stops on 100% verified seed retrieval, candidate exhaustion, API error or a configurable request budget (240 by default). After budget/error stops, continue from the last verified strategy. The initial and final retrieval, hit count, iteration history, per-paper retrieval and blocking concepts, and PubMed warnings are available for inspection/export. Unmatched/ambiguous seeds are explicitly outside the denominator; 100% is not proof of comprehensive sensitivity and can reflect overfitting to the seed corpus. Use independent known relevant papers for validation. 
+
 This is a starting strategy, not a validated systematic-review search. Check concept boundaries, semantic relevance, wildcard expansion and recall against known studies. No incomplete concept block is silently omitted. The older manual builder remains available.
 
 ---
