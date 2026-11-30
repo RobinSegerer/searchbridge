@@ -122,6 +122,10 @@ def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batc
     current = [list(dict.fromkeys(b)) for b in blocks]
     if not target or not current or any(not b for b in current):
         raise ValueError("Nonempty reference set and concept blocks required.")
+    if refine and len(current)<2:
+        raise ValueError("Precision calibration requires at least two independent concept blocks.")
+    if refine and len({c for b in current for c in b}) != sum(map(len,current)):
+        raise ValueError("The same query clause cannot occur in multiple dimensions.")
     if len(candidates)!=len(current):
         raise ValueError("Each block must have a candidate list.")
     rank_to_pmid = rank_to_pmid or {}
@@ -131,7 +135,7 @@ def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batc
     try:
         out.baseline_found = out.found = probe.matching(out.query,target)
         out.baseline_total = out.total = probe.count(out.query)
-        out.history.append({"Step":0,"Concept block":"","Added term":"","Recovered":len(out.found),
+        out.history.append({"Step":0,"Concept block":"","Added term":"","Action":"Initial","Changed term(s)":"","Recovered":len(out.found),
             "Reference set":len(target),"PubMed hits":out.total,"Block gain":0,"Query":out.query})
         if out.found != target:
             coverage = [probe.matching(query_for([b]),target) for b in current]
@@ -147,7 +151,8 @@ def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batc
             changed = False
             for i in sorted(incomplete,key=lambda j:(len(coverage[j]),j)):
                 missing = target-coverage[i]
-                remaining = [c for c in candidates[i] if c.clause not in tested[i]]
+                remaining = [c for c in candidates[i] if c.clause not in tested[i]
+                             and (not refine or all(c.clause not in b for j,b in enumerate(current) if j!=i))]
                 remaining.sort(key=lambda c:-len(missing & {rank_to_pmid.get(r) for r in c.source_ranks}))
                 viable = []
                 # Probe only relevant candidates, in small batches; stop scanning
@@ -196,7 +201,7 @@ def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batc
                 tested[i].add(candidate.clause)
                 current=proposed
                 out.query,out.found,out.total=q,found,total
-                out.history.append({"Step":len(out.history),"Concept block":i+1,"Added term":candidate.clause,
+                out.history.append({"Step":len(out.history),"Concept block":i+1,"Added term":candidate.clause,"Action":"Add","Changed term(s)":candidate.clause,
                     "Recovered":len(found),"Reference set":len(target),"PubMed hits":total,
                     "Block gain":gain,"Query":q})
                 changed=True
@@ -244,7 +249,10 @@ def refine_query(current,candidates,target,probe,out,swap_limit=8):
     def trial(i,new,action,description,best):
         proposed=[list(b) for b in current]
         proposed[i]=list(dict.fromkeys(new))
-        if not proposed[i] or proposed[i]==current[i]:
+        if (not proposed[i] or proposed[i]==current[i]
+                or any(c in b for c in proposed[i] for j,b in enumerate(current) if j!=i)):
+            return best
+        if len(proposed)<2:
             return best
         q=query_for(proposed)
         if probe.matching(q,target)!=target:
