@@ -1,6 +1,7 @@
 """Simple expanding ranked vocabulary search. No block selection or OR fallback."""
 from dataclasses import dataclass, field
 from copy import deepcopy
+from functools import lru_cache
 from cluster_validation import vocabulary, Group
 from concept_similarity import strong_link, conflicts, normalized, role
 from question_facets import tokens, parse_facets, assign_facets
@@ -37,10 +38,14 @@ class IterationResult:
     calls: int = 0
     warnings: list = field(default_factory=list)
 
+@lru_cache(maxsize=4096)
+def _token_key(label):
+    return frozenset(tokens(label))
+
 def _link(a,b):
     if conflicts(a,b):
         return False
-    return strong_link(a,b) or bool(tokens(a.label) and tokens(a.label)==tokens(b.label))
+    return strong_link(a,b) or bool(_token_key(a.label) and _token_key(a.label)==_token_key(b.label))
 
 def _similarity(a,b):
     if conflicts(a,b):
@@ -132,8 +137,10 @@ def cluster_terms(terms):
         return []
     sim=[[1. if i==j else _similarity(a,b) for j,b in enumerate(terms)] for i,a in enumerate(terms)]
     clusters=[[i] for i in range(n)]
+    blocked=[[conflicts(a,b) for b in terms] for a in terms]
+    links=[[i!=j and _link(a,b) for j,b in enumerate(terms)] for i,a in enumerate(terms)]
     def compatible(a,b):
-        return not any(conflicts(terms[i],terms[j]) for i in a for j in b)
+        return not any(blocked[i][j] for i in a for j in b)
     # Must-links bridge spelling/inflection variants and known equivalents.
     changed=True
     while changed:
@@ -141,7 +148,7 @@ def cluster_terms(terms):
         for i in range(len(clusters)):
             for j in range(i+1,len(clusters)):
                 a,b=clusters[i],clusters[j]
-                if compatible(a,b) and any(_link(terms[x],terms[y]) for x in a for y in b):
+                if compatible(a,b) and any(links[x][y] for x in a for y in b):
                     a.extend(b); del clusters[j]; changed=True; break
             if changed:
                 break
@@ -207,11 +214,9 @@ def run_iterations(text_rows,mesh_rows,pmids,probe,encoder=None,metadata=None,
             try:
                 terms,filtered=_prepare(text_rows[:nt],mesh_rows[:nm],encoder,metadata,vectors)
             except Exception as exc:
-                # A failed model must never masquerade as semantic clustering.
-                encoder=None
-                vectors={}
-                mode="lexical fallback (embedding failure)"
-                terms,filtered=_prepare(text_rows[:nt],mesh_rows[:nm],None,metadata,vectors)
+                out.status="partial"
+                out.message="Semantic clustering failed: "+type(exc).__name__+". Previous verified draft retained, if available."
+                break
             if not terms:
                 continue
             terms,removed=_deduplicate(terms,probe,pair_cache,question,encoder)
