@@ -79,5 +79,55 @@ class TestIterations(unittest.TestCase):
         self.assertEqual(r.status,"complete")
         self.assertEqual(len(r.attempts),1)
 
+    def test_hard_four_cluster_limit_and_unassigned_audit(self):
+        class ManyEncoder:
+            def embed(self,labels,batch_size=32):
+                for x in labels:
+                    j=int(x.split()[-1])
+                    yield tuple(float(i==j) for i in range(7))
+        rows=[row("distinct topic "+str(i)) for i in range(7)]
+        sets={c:{"1","2"} for t in vocabulary(rows,"tiab") for c in t.clauses()}
+        r=run_iterations(rows,[],{"1","2"},SetProbe(sets),ManyEncoder())
+        self.assertEqual(r.status,"complete")
+        self.assertLessEqual(len(r.best.groups),4)
+        self.assertEqual(len(r.best.groups),4)
+        self.assertEqual(len(r.best.omitted),3)
+        self.assertEqual(r.best.query.count("\nAND\n"),3)
+
+    def test_reduces_three_clusters_and_omits_unrelated_terms(self):
+        class ThreeEncoder:
+            def embed(self,labels,batch_size=32):
+                for x in labels:
+                    j=0 if x.startswith("sleep") else 1 if x.startswith("depression") else 2
+                    yield tuple(float(i==j) for i in range(3))
+        rows=[row("sleep quality"),row("depression symptoms"),row("sleep duration"),
+              row("depression disorder"),row("unrelated context")]
+        sets={c:({"1"} if "unrelated" in c else {"1","2"}) for t in vocabulary(rows,"tiab") for c in t.clauses()}
+        r=run_iterations(rows,[],{"1","2"},SetProbe(sets),ThreeEncoder())
+        self.assertEqual(r.status,"complete")
+        self.assertEqual([len(a.groups) for a in r.attempts],[3,2])
+        self.assertEqual(r.best.iteration,1)
+        self.assertEqual(r.best.stage,"Reduce clusters")
+        self.assertNotIn("unrelated context",r.best.query)
+        self.assertTrue(any(x["Term"]=="unrelated context" for x in r.best.omitted))
+
+    def test_new_terms_extend_existing_cores(self):
+        class ThreeEncoder:
+            def embed(self,labels,batch_size=32):
+                for x in labels:
+                    j=0 if x.lower().startswith("sleep") else 1 if x.lower().startswith("depression") else 2
+                    yield tuple(float(i==j) for i in range(3))
+        t,m=self.inputs()
+        t[39]=row("unrelated new concept")
+        sets={c:({"1","2"} if "additional" in c else {"1"}) for v in vocabulary(t,"tiab")+vocabulary(m,"mh") for c in v.clauses()}
+        r=run_iterations(t,m,{"1","2"},SetProbe(sets),ThreeEncoder())
+        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.best.iteration,2)
+        self.assertEqual(len(r.best.groups),2)
+        self.assertIn("sleep additional",r.best.query)
+        self.assertIn("depression additional",r.best.query)
+        self.assertNotIn("unrelated new concept",r.best.query)
+        self.assertTrue(any(x["Term"]=="unrelated new concept" for x in r.best.omitted))
+
 if __name__=="__main__":
     unittest.main()
