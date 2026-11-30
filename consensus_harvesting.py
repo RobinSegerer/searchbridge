@@ -9,8 +9,9 @@ from collections import Counter, defaultdict
 import requests
 import streamlit as st
 from server_secrets import secret
-from auto_query import suggest_concepts, group_text, select_terms, format_block, build_query, content_words, CHECKTAGS
-from seed_recall import PubMedProbe, Candidate, optimize
+from auto_query import group_text
+from seed_recall import PubMedProbe
+from cluster_search import build_clusters, optimize_clusters
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
 
@@ -273,180 +274,65 @@ def render():
 
 def render_auto(question,papers,title_weight,min_df,mesh,matches):
     st.markdown("#### Automatic search strategy")
-    st.caption("Generate and calibrate a PubMed query in one step: at least two distinct concepts, full verified seed recall, then minimize total hits.")
-    inferred=list(dict.fromkeys(c.strip() for c in suggest_concepts(question) if c.strip()))
-    # Always render the primary action, even if the prerequisites fail.
-    # The optional editor is a recovery path, not a prerequisite to see it.
-    with st.expander("Optional: review detected search dimensions"):
-        labels=st.text_area("Concepts (one per line)",value="\n".join(inferred),
-                            key="consensus_simple_concepts",height=90)
-        st.caption("Use distinct concepts corresponding to PICO, PCC, SPIDER or another suitable framework.")
-    concepts=list(dict.fromkeys(c.strip() for c in labels.splitlines() if c.strip()))[:6]
-    anchors=[frozenset(content_words(c)) for c in concepts]
-    valid_concepts=len(concepts)>=2 and all(anchors) and len(set(anchors))==len(anchors)
+    st.caption("Group informative harvested TIAB and MeSH terms by conceptual similarity (OR), then test and combine suitable blocks (AND) in PubMed. No mandatory PICO dimensions.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    sig=(question,tuple(concepts),tuple(sorted(target)))
+    sig=("cluster-v1",question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
-        st.session_state.pop("consensus_auto_result",None)
         st.session_state.pop("consensus_recall_result",None)
+        st.session_state.pop("consensus_clusters",None)
         st.session_state["consensus_auto_signature"]=sig
     previous=st.session_state.get("consensus_recall_result")
-    resume=bool(valid_concepts and target and previous is not None
-        and previous.target==frozenset(target) and previous.history and (
-        previous.status in ("budget","error") or getattr(previous,"precision_status","") in ("budget","error")))
+    resume=previous is not None and previous.target==frozenset(target) and previous.history and (
+        previous.status in ("budget","error") or getattr(previous,"precision_status","") in ("budget","error"))
     button=st.button("Continue search optimization" if resume else "Generate optimized PubMed search string",
                      type="primary",key="consensus_auto_generate")
-    if not valid_concepts:
-        msg="At least two distinct search dimensions are needed. Rephrase the question or add a second concept in the optional dimension editor above."
-        if button:
-            st.error(msg)
-        else:
-            st.warning(msg)
-        return
-    st.caption("Detected dimensions: "+" · ".join(concepts))
+    if button and not target:
+        bar=st.progress(0.0,text="Retrying PubMed matching…")
+        try:
+            mesh,matches,indexed=mesh_match(papers,bar.progress,secret("NCBI_EMAIL"),secret("NCBI_API_KEY"))
+            st.session_state["consensus_mesh"]=(mesh,matches,indexed)
+            st.session_state.pop("consensus_overview",None)
+        finally:
+            bar.empty()
+        target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
+        st.session_state["consensus_auto_signature"]=("cluster-v1",question,tuple(sorted(target)))
     if not target:
-        if button:
-            bar=st.progress(0.0,text="Retrying PubMed matching…")
-            try:
-                mesh,matches,indexed=mesh_match(papers,bar.progress,secret("NCBI_EMAIL"),secret("NCBI_API_KEY"))
-                st.session_state["consensus_mesh"]=(mesh,matches,indexed)
-                st.session_state.pop("consensus_overview",None)
-            finally:
-                bar.empty()
-            target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-            if not target:
-                st.error("PubMed matching returned no verified PMIDs. A calibrated strategy cannot be generated. Check the match statuses in Seed papers.")
-                return
-            st.session_state["consensus_auto_signature"]=(question,tuple(concepts),tuple(sorted(target)))
-        else:
-            st.warning("No verified PubMed seed papers yet. The button will retry PubMed matching before generating the strategy.")
-            return
-    if button and not resume:
-        st.session_state.pop("consensus_recall_result",None)
-        st.session_state.pop("consensus_auto_result",None)
-        grouped=group_text(rank_terms(papers,"Title + abstract",title_weight,1))
-        mesh_rows=[dict(r, **{"Auto MeSH score": r["Documents"] + .5*r.get("Major topic",0)}) for r in mesh]
-        mesh_rows.sort(key=lambda r:(-r["Auto MeSH score"],r["Term"]))
-        blocks=[]
-        used=set()
-        with st.spinner("Building the initial search strategy…"):
-            for concept in concepts:
-                ranked=apply_ranking(grouped,concept,"Hybrid",.8,"Score","TF-IDF rank")
-                ranked_mesh=apply_ranking(mesh_rows,concept,"Hybrid",.8,"Auto MeSH score","Frequency rank")
-                selected=select_terms(grouped,concept,6,ranked=ranked)
-                controlled=select_terms(mesh_rows,concept,3,mesh=True,ranked=ranked_mesh)
-                block=format_block(selected,controlled)
-                clauses=[c for c in block[1:-1].split(" OR ") if c and c not in used] if block else []
-                if not clauses:
-                    st.warning("No suitable distinct harvested terms for: "+concept+". Review the detected search dimensions.")
-                    return
-                used.update(clauses)
-                blocks.append("("+ " OR ".join(clauses)+")")
-        st.session_state["consensus_auto_result"]=blocks
-    blocks=st.session_state.get("consensus_auto_result")
-    if blocks:
-        query=build_query(blocks)
-        if query:
-            render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,True,
-                               run=button and not resume,resume=button and resume)
-
-
-def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,use_semantic,run=False,resume=False):
-    valid=[m for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))]
-    target={str(m["PMID"]) for m in valid}
-    unresolved=[m for m in matches if not m.get("PMID")]
-    if not target:
-        st.info("Match the Consensus seeds in PubMed first; no verified target set is available.")
+        st.warning("No verified PubMed seeds available. Generate will retry PubMed matching; see match statuses in Seed papers.")
         return
-    st.write(f"{len(target)} distinct verified PMIDs out of {len(papers)} Consensus seeds.")
-    if unresolved:
-        st.caption(f"{len(unresolved)} seeds without verified PMIDs are not in the denominator. Not found does not prove absence from PubMed.")
-        if any(str(m.get("Status","")).startswith(("Lookup error","Ambiguous")) for m in unresolved):
-            st.warning("Some matches are ambiguous or failed. Retry matching or verify them manually; even 100% recall of the verified set will not resolve those records.")
-    budget=480
-    previous=st.session_state.get("consensus_recall_result")
-    if run or resume:
-        start_query=previous.query if resume else query
-        start_blocks=start_query.split("\nAND\n") if resume else blocks
-        if resume:
-            st.caption("Continuing from the last verified strategy.")
-        # Use PubMed's actual title/abstract when available, preserving the
-        # original Consensus rank for source tracing; otherwise retain seed text.
+    st.caption(f"{len(target)} verified PubMed seeds out of {len(papers)} Consensus papers.")
+    if button:
+        # Keep actual PubMed text and seed ranks; use Consensus text if no
+        # PubMed abstract is available. No manually specified concepts.
         corpus=[dict(p) for p in papers]
-        rank_to_pmid={}
-        for m in valid:
+        for m in matches:
             rank=int(m["Rank"])
-            rank_to_pmid[rank]=str(m["PMID"])
-            if 1<=rank<=len(corpus):
+            if 1<=rank<=len(corpus) and str(m.get("PMID","")) in target:
                 for field,label in (("title","PubMed title"),("abstract","PubMed abstract")):
                     if m.get(label):
                         corpus[rank-1][field]=m[label]
-        bar=st.progress(0.0,text="Preparing topical candidates")
-        probe=PubMedProbe(email=secret("NCBI_EMAIL"),api_key=secret("NCBI_API_KEY"),budget=int(budget),
-                          progress=lambda n,max_n:bar.progress(n/max_n,text=f"PubMed ESearch request {n}/{max_n}"))
+        budget=min(1200,480+(previous.calls if resume else 0))
+        bar=st.progress(0.0,text="Grouping informative search terms…")
+        probe=PubMedProbe(email=secret("NCBI_EMAIL"),api_key=secret("NCBI_API_KEY"),budget=budget,
+                          progress=lambda n,max_n:bar.progress(n/max_n,text=f"Testing PubMed queries: {n}/{max_n}"))
         try:
-            # Rank alternatives even when the starting strategy has full recall.
-            pools=[]
-            text_pool=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
-            text_pool=[r for r in text_pool if any(int(x) in rank_to_pmid for x in r["Consensus ranks"].split(",") if x.strip().isdigit())]
-            mesh_pool=sorted((dict(r, **{"Recall score":r["Documents"]+.5*r.get("Major topic",0)}) for r in mesh),key=lambda r:-r["Recall score"])
-            for concept in concepts:
-                anchor=content_words(concept)
-                ranked=apply_ranking(text_pool,concept,"Hybrid",.8,"Score","TF-IDF rank") if use_semantic else text_pool
-                ranked_mesh=apply_ranking(mesh_pool,concept,"Hybrid",.8,"Recall score","Frequency rank") if use_semantic else mesh_pool
-                # Lexical overlap or local semantic relevance; generic check
-                # tags are not allowed without an explicit matching concept.
-                pool=[]
-                for rows,is_mesh in ((ranked,False),(ranked_mesh,True)):
-                    for r in rows:
-                        overlap=bool(anchor & content_words(r["Term"]))
-                        similarity=r.get("Semantic similarity")
-                        anchor_words=content_words(r["Term"])
-                        if len(anchor)>1 and len(anchor_words)==1 and not (isinstance(similarity,(int,float)) and similarity>=.65):
-                            continue
-                        if not overlap and not (isinstance(similarity,(int,float)) and similarity>=.55):
-                            continue
-                        if is_mesh and r["Term"].lower() in CHECKTAGS and not overlap:
-                            continue
-                        ranks=frozenset(int(x) for x in str(r.get("Consensus ranks","")).split(",") if x.strip().isdigit())
-                        for term in ([r["Term"]] if is_mesh else list(dict.fromkeys(r.get("Patterns",[r["Term"]])+r.get("Variants",[])))):
-                            if '"' not in term:
-                                pool.append(Candidate(f'"{term}"[{"mh" if is_mesh else "tiab"}]',ranks))
-                                if is_mesh:
-                                    pool.append(Candidate(f'"{term}"[mh:noexp]',ranks))
-                pools.append(list(dict.fromkeys(pool)))
-            # The generated blocks contain only quoted term clauses; the
-            # internal OR delimiters never include user-edited Boolean syntax.
-            parsed=[b[1:-1].split(" OR ") for b in start_blocks]
-            # Do not offer the same clause as a synonym for multiple dimensions.
-            owners=defaultdict(set)
-            for i,pool in enumerate(pools):
-                for c in pool:
-                    owners[c.clause].add(i)
-            pools=[[c for c in pool if len(owners[c.clause])==1] for pool in pools]
-            result=optimize(parsed,pools,target,probe,rank_to_pmid,refine=True)
-            if resume and result.history:
-                if result.baseline_found!=previous.found:
-                    st.warning("PubMed coverage changed since the last run; the audit starts anew with the current live baseline.")
-                else:
-                    prior=list(previous.history)
-                    offset=len(prior)-1
-                    result.history=prior+[dict(h,Step=h["Step"]+offset) for h in result.history[1:]]
-                    result.baseline_found=previous.baseline_found
-                    result.baseline_total=previous.baseline_total
-                    result.calls+=previous.calls
-            elif resume and not result.history:
-                st.warning("Continuation could not verify the starting query; the previous audit is retained.")
-                result=previous
+            with st.spinner("Grouping title/abstract and MeSH vocabulary…"):
+                grouped=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
+                try:
+                    encoder=_consensus_encoder()
+                except EmbeddingError:
+                    encoder=None
+                groups,mode=build_clusters(grouped,mesh,question,encoder)
+                st.session_state["consensus_clusters"]=(groups,mode)
+            if not groups:
+                st.warning("No informative vocabulary could be harvested.")
+                return
+            result=optimize_clusters(groups,target,probe,previous=previous if resume else None)
             st.session_state["consensus_recall_result"]=result
         except (RuntimeError,ValueError) as exc:
-            if not resume:
-                st.session_state.pop("consensus_recall_result",None)
             st.error("Calibration failed: "+str(exc))
         finally:
             probe.close()
             bar.empty()
-        # Refresh the primary button label after the result has been saved.
         if st.session_state.get("consensus_recall_result") is not None:
             st.rerun()
     result=st.session_state.get("consensus_recall_result")
@@ -459,9 +345,9 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
     c3.metric("Total PubMed hits",f"{result.total:,}" if result.total is not None else "Not verified",
               delta=f"{result.total-result.baseline_total:+,}" if result.total is not None and result.baseline_total is not None else None,delta_color="off")
     if result.status=="complete":
-        st.success("100% of the verified seed PMIDs recovered across all required dimensions.")
+        st.success("100% of the verified seed PMIDs recovered.")
         if getattr(result,"precision_status","")=="finished":
-            st.caption("No further improvement found in the tested deletion and replacement neighborhood (not a global minimum).")
+            st.caption("No further improvement found among tested cluster combinations and term changes (not a global minimum).")
         else:
             st.warning("Full recall verified, but hit-count minimization is incomplete. "+result.message)
     else:
@@ -469,7 +355,7 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
     if result.baseline_total and result.total is not None:
         change=100*(result.baseline_total-result.total)/result.baseline_total
         st.caption(f"Net hit reduction relative to initial query: {change:+.1f}% (not measured precision).")
-    st.caption(f"{result.calls} ESearch requests; {max(0,len(result.history)-1)} accepted query changes (expansion, removal, or replacement). No dimension was removed. This is calibration on the same seeds, not independent sensitivity validation.")
+    st.caption(f"{result.calls} ESearch requests; {max(0,len(result.history)-1)} accepted query changes. Only clusters supported by live seed coverage are retained in a full-recall strategy. This is calibration on the same seeds, not independent sensitivity validation.")
     if result.history:
         st.code(result.query,language="text")
         st.download_button("Download PubMed search string",result.query,"consensus_calibrated_query.txt",key="consensus_recall_download")
@@ -482,10 +368,15 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
             audit.append({"Consensus rank":m["Rank"],"Title":m["Title"],"DOI":m["DOI"],"PMID":pmid,
                           "Match status":m["Status"],"Initial retrieval":("Found" if pmid in result.baseline_found else "Missing") if pmid in target else "Not verified",
                           "Final retrieval":("Found" if pmid in result.found else "Missing") if pmid in target else "Not verified",
-                          "Blocking concepts":", ".join(concepts[i] for i,b in enumerate(result.block_coverage) if pmid in target and pmid not in b)})
+                          })
         with st.expander("Per-paper recall audit",expanded=result.status!="complete"):
             st.dataframe(audit,use_container_width=True)
             download("Export per-paper recall audit",audit,"consensus_recall_papers.csv")
+    if "consensus_clusters" in st.session_state:
+        groups,mode=st.session_state["consensus_clusters"]
+        with st.expander("Automatically grouped terms"):
+            st.caption("Grouping method: "+mode+". Semantic similarity suggests related terms; it does not establish synonymy.")
+            st.dataframe([{"Concept":g.label,"TIAB terms":", ".join(t.label for t in g.terms if t.kind=="tiab"),"MeSH terms":", ".join(t.label for t in g.terms if t.kind=="mh")} for g in groups],hide_index=True,use_container_width=True)
     if result.warnings:
         with st.expander("PubMed query warnings (inspect before use)"):
             st.dataframe(result.warnings,use_container_width=True)
