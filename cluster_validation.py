@@ -274,29 +274,29 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             out.message="No verified PubMed seed IDs. No block can be certified as sufficient."
             return out
         complete=[i for i in eligible_indices() if coverage[i]==target]
-        # Before accepting a broad OR fallback, try genuinely related reserve
-        # terms in a few near-complete concept blocks. This may recover a
-        # usable AND block without mixing unrelated clusters.
-        if not complete:
-            near=sorted((i for i,hits in coverage.items() if groups[i].eligible and len(hits)>=.50*len(target)),
-                        key=lambda i:(-len(coverage[i]),i))[:4]
-            for i in near:
+        # Try to restore incomplete substantive blocks even when one
+        # other concept already covers all seeds. Otherwise a broad IQ block
+        # would suppress recovery of an independent temporal concept.
+        near=sorted((i for i,hits in coverage.items()
+                     if groups[i].eligible and hits!=target and len(hits)>=.50*len(target)),
+                    key=lambda i:(-len(coverage[i]),i))[:4]
+        for i in near:
+            missing=target-coverage[i]
+            eligible=[]
+            for t in plan.reserve:
+                if _best_group(t,groups)==i and t not in groups[i].items:
+                    eligible.append(t)
+            eligible.sort(key=lambda t:(-len(missing&{rank_to_pmid.get(r) for r in t.ranks}),t.rank,t.kind))
+            for t in eligible[:12]:
+                if not missing:
+                    break
+                if not probe.matching(query_for([t.clauses()]),missing):
+                    continue
+                groups[i].items.append(t)
+                groups[i].expanded.append(t.label)
+                test_block(i)
                 missing=target-coverage[i]
-                eligible=[]
-                for t in plan.reserve:
-                    if _best_group(t,groups)==i and t not in groups[i].items:
-                        eligible.append(t)
-                eligible.sort(key=lambda t:(-len(missing&{rank_to_pmid.get(r) for r in t.ranks}),t.rank,t.kind))
-                for t in eligible[:12]:
-                    if not missing:
-                        break
-                    if not probe.matching(query_for([t.clauses()]),missing):
-                        continue
-                    groups[i].items.append(t)
-                    groups[i].expanded.append(t.label)
-                    test_block(i)
-                    missing=target-coverage[i]
-            complete=[i for i in eligible_indices() if coverage[i]==target]
+        complete=[i for i in eligible_indices() if coverage[i]==target]
         if not complete:
             # Recover missing seeds across the whole vocabulary, not by
             # artificial OR additions to unrelated concept blocks.
