@@ -15,6 +15,7 @@ on:
       - comprehensive_search.py
       - cluster_validation.py
       - concept_similarity.py
+      - query_redundancy.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
