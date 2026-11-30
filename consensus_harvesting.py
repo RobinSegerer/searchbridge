@@ -402,7 +402,7 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
         if any(str(m.get("Status","")).startswith(("Lookup error","Ambiguous")) for m in unresolved):
             st.warning("Some matches are ambiguous or failed. Retry matching or verify them manually; even 100% recall of the verified set will not resolve those records.")
     st.caption("Calibration starts from the automatically generated concept blocks above, not manually edited query text. All selected dimensions remain mandatory. Expansion is followed by live removal and replacement tests, even if the initial query already recovers all seeds.")
-    budget=st.number_input("Maximum PubMed requests per calibration run",30,1200,240,30,key="consensus_recall_budget")
+    budget=st.number_input("Maximum PubMed requests per calibration run",30,1200,480,30,key="consensus_recall_budget")
     previous=st.session_state.get("consensus_recall_result")
     can_resume=previous is not None and previous.target==frozenset(target) and (previous.status in ("budget","error") or getattr(previous,"precision_status","") in ("budget","error")) and bool(previous.history)
     run=st.button("Test and iteratively optimize in PubMed",type="primary",key="consensus_recall_run")
@@ -427,38 +427,36 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
         probe=PubMedProbe(email=secret("NCBI_EMAIL"),api_key=secret("NCBI_API_KEY"),budget=int(budget),
                           progress=lambda n,max_n:bar.progress(n/max_n,text=f"PubMed ESearch request {n}/{max_n}"))
         try:
-            # Probe the baseline before ranking thousands of terms unnecessarily.
-            initial=probe.matching(start_query,target)
+            # Rank alternatives even when the starting strategy has full recall.
             pools=[]
-            if True:  # alternatives also needed when baseline has full recall
-                text_pool=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
-                text_pool=[r for r in text_pool if any(int(x) in rank_to_pmid for x in r["Consensus ranks"].split(",") if x.strip().isdigit())]
-                mesh_pool=sorted((dict(r, **{"Recall score":r["Documents"]+.5*r.get("Major topic",0)}) for r in mesh),key=lambda r:-r["Recall score"])
-                for concept in concepts:
-                    anchor=content_words(concept)
-                    ranked=apply_ranking(text_pool,concept,"Hybrid",.8,"Score","TF-IDF rank") if use_semantic else text_pool
-                    ranked_mesh=apply_ranking(mesh_pool,concept,"Hybrid",.8,"Recall score","Frequency rank") if use_semantic else mesh_pool
-                    # Lexical overlap or local semantic relevance; generic check
-                    # tags are not allowed without an explicit matching concept.
-                    pool=[]
-                    for rows,is_mesh in ((ranked,False),(ranked_mesh,True)):
-                        for r in rows:
-                            overlap=bool(anchor & content_words(r["Term"]))
-                            similarity=r.get("Semantic similarity")
-                            anchor_words=content_words(r["Term"])
-                            if len(anchor)>1 and len(anchor_words)==1 and not (isinstance(similarity,(int,float)) and similarity>=.65):
-                                continue
-                            if not overlap and not (isinstance(similarity,(int,float)) and similarity>=.55):
-                                continue
-                            if is_mesh and r["Term"].lower() in CHECKTAGS and not overlap:
-                                continue
-                            ranks=frozenset(int(x) for x in str(r.get("Consensus ranks","")).split(",") if x.strip().isdigit())
-                            for term in ([r["Term"]] if is_mesh else list(dict.fromkeys(r.get("Patterns",[r["Term"]])+r.get("Variants",[])))):
-                                if '"' not in term:
-                                    pool.append(Candidate(f'"{term}"[{"mh" if is_mesh else "tiab"}]',ranks))
-                                    if is_mesh:
-                                        pool.append(Candidate(f'"{term}"[mh:noexp]',ranks))
-                    pools.append(list(dict.fromkeys(pool)))
+            text_pool=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
+            text_pool=[r for r in text_pool if any(int(x) in rank_to_pmid for x in r["Consensus ranks"].split(",") if x.strip().isdigit())]
+            mesh_pool=sorted((dict(r, **{"Recall score":r["Documents"]+.5*r.get("Major topic",0)}) for r in mesh),key=lambda r:-r["Recall score"])
+            for concept in concepts:
+                anchor=content_words(concept)
+                ranked=apply_ranking(text_pool,concept,"Hybrid",.8,"Score","TF-IDF rank") if use_semantic else text_pool
+                ranked_mesh=apply_ranking(mesh_pool,concept,"Hybrid",.8,"Recall score","Frequency rank") if use_semantic else mesh_pool
+                # Lexical overlap or local semantic relevance; generic check
+                # tags are not allowed without an explicit matching concept.
+                pool=[]
+                for rows,is_mesh in ((ranked,False),(ranked_mesh,True)):
+                    for r in rows:
+                        overlap=bool(anchor & content_words(r["Term"]))
+                        similarity=r.get("Semantic similarity")
+                        anchor_words=content_words(r["Term"])
+                        if len(anchor)>1 and len(anchor_words)==1 and not (isinstance(similarity,(int,float)) and similarity>=.65):
+                            continue
+                        if not overlap and not (isinstance(similarity,(int,float)) and similarity>=.55):
+                            continue
+                        if is_mesh and r["Term"].lower() in CHECKTAGS and not overlap:
+                            continue
+                        ranks=frozenset(int(x) for x in str(r.get("Consensus ranks","")).split(",") if x.strip().isdigit())
+                        for term in ([r["Term"]] if is_mesh else list(dict.fromkeys(r.get("Patterns",[r["Term"]])+r.get("Variants",[])))):
+                            if '"' not in term:
+                                pool.append(Candidate(f'"{term}"[{"mh" if is_mesh else "tiab"}]',ranks))
+                                if is_mesh:
+                                    pool.append(Candidate(f'"{term}"[mh:noexp]',ranks))
+                pools.append(list(dict.fromkeys(pool)))
             # The generated blocks contain only quoted term clauses; the
             # internal OR delimiters never include user-edited Boolean syntax.
             parsed=[b[1:-1].split(" OR ") for b in start_blocks]
@@ -507,6 +505,9 @@ def render_seed_recall(concepts,blocks,query,papers,matches,mesh,title_weight,us
             st.warning("Full recall verified, but hit-count minimization is incomplete. "+result.message)
     else:
         st.warning("100% seed recall not demonstrated. "+result.message)
+    if result.baseline_total and result.total is not None:
+        change=100*(result.baseline_total-result.total)/result.baseline_total
+        st.caption(f"Net hit reduction relative to initial query: {change:+.1f}% (not measured precision).")
     st.caption(f"{result.calls} ESearch requests; {max(0,len(result.history)-1)} accepted query changes (expansion, removal, or replacement). No dimension was removed. This is calibration on the same seeds, not independent sensitivity validation.")
     if result.history:
         with st.expander("Iteration history and query changes",expanded=True):
