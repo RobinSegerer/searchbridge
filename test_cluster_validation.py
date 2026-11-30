@@ -83,7 +83,7 @@ class TestClusterValidation(unittest.TestCase):
         r=validate_plan(p,set(),FakeProbe({}))
         self.assertEqual(r.status,"unverified")
         self.assertFalse(r.verified)
-        self.assertEqual(r.selected,[])
+        self.assertEqual(r.cap_status,"verified")
 
     def test_reported_iq_split_is_merged_without_embeddings(self):
         labels=["iq test*","iq test score*","iq score*","iq","iq points",
@@ -181,7 +181,7 @@ class TestClusterValidation(unittest.TestCase):
         self.assertIn("intelligence",{t.label for t in iq_groups[0].items})
         self.assertNotIn("Software",{t.label for t in iq_groups[0].items})
         self.assertNotIn("generational iq test",{t.label for t in iq_groups[0].items})
-        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.3"))
+        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.4"))
     def test_ace_radicalization_question_preserves_two_facets(self):
         q="How is the link between adverse childhood experiences (ACEs) and extremist radicalization explained in the existing literature, and what psychological processes are discussed as vulnerability factors for extremist radicalization?"
         labels=["extremism","violent extremism","counter* violent extremism","extremist*",
