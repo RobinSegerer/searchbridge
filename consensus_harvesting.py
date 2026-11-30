@@ -275,32 +275,52 @@ def render_auto(question,papers,title_weight,min_df,mesh,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Generate and calibrate a PubMed query in one step: at least two distinct concepts, full verified seed recall, then minimize total hits.")
     inferred=list(dict.fromkeys(c.strip() for c in suggest_concepts(question) if c.strip()))
-    # Keep manual input out of the normal workflow. Only an optional correction
-    # is offered for genuinely ambiguous question decomposition.
+    # Always render the primary action, even if the prerequisites fail.
+    # The optional editor is a recovery path, not a prerequisite to see it.
     with st.expander("Optional: review detected search dimensions"):
         labels=st.text_area("Concepts (one per line)",value="\n".join(inferred),
                             key="consensus_simple_concepts",height=90)
         st.caption("Use distinct concepts corresponding to PICO, PCC, SPIDER or another suitable framework.")
     concepts=list(dict.fromkeys(c.strip() for c in labels.splitlines() if c.strip()))[:6]
     anchors=[frozenset(content_words(c)) for c in concepts]
-    if len(concepts)<2 or not all(anchors) or len(set(anchors))!=len(anchors):
-        st.warning("At least two independent concepts could not be inferred. Rephrase the research question or correct the detected dimensions above.")
-        return
-    st.caption("Detected dimensions: "+" · ".join(concepts))
+    valid_concepts=len(concepts)>=2 and all(anchors) and len(set(anchors))==len(anchors)
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    if not target:
-        st.warning("No verified PubMed seed papers are available. A calibrated strategy cannot be generated.")
-        return
     sig=(question,tuple(concepts),tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
         st.session_state.pop("consensus_auto_result",None)
         st.session_state.pop("consensus_recall_result",None)
         st.session_state["consensus_auto_signature"]=sig
     previous=st.session_state.get("consensus_recall_result")
-    resume=previous is not None and previous.target==frozenset(target) and bool(previous.history) and (
-        previous.status in ("budget","error") or getattr(previous,"precision_status","") in ("budget","error"))
+    resume=bool(valid_concepts and target and previous is not None
+        and previous.target==frozenset(target) and previous.history and (
+        previous.status in ("budget","error") or getattr(previous,"precision_status","") in ("budget","error")))
     button=st.button("Continue search optimization" if resume else "Generate optimized PubMed search string",
                      type="primary",key="consensus_auto_generate")
+    if not valid_concepts:
+        msg="At least two distinct search dimensions are needed. Rephrase the question or add a second concept in the optional dimension editor above."
+        if button:
+            st.error(msg)
+        else:
+            st.warning(msg)
+        return
+    st.caption("Detected dimensions: "+" · ".join(concepts))
+    if not target:
+        if button:
+            bar=st.progress(0.0,text="Retrying PubMed matching…")
+            try:
+                mesh,matches,indexed=mesh_match(papers,bar.progress,secret("NCBI_EMAIL"),secret("NCBI_API_KEY"))
+                st.session_state["consensus_mesh"]=(mesh,matches,indexed)
+                st.session_state.pop("consensus_overview",None)
+            finally:
+                bar.empty()
+            target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
+            if not target:
+                st.error("PubMed matching returned no verified PMIDs. A calibrated strategy cannot be generated. Check the match statuses in Seed papers.")
+                return
+            st.session_state["consensus_auto_signature"]=(question,tuple(concepts),tuple(sorted(target)))
+        else:
+            st.warning("No verified PubMed seed papers yet. The button will retry PubMed matching before generating the strategy.")
+            return
     if button and not resume:
         st.session_state.pop("consensus_recall_result",None)
         st.session_state.pop("consensus_auto_result",None)
