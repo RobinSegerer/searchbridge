@@ -130,15 +130,22 @@ def _hierarchical(terms,threshold=.60):
     clusters=_concept_merge(clusters)
     return [Group(sorted(c,key=lambda t:t.rank),min(c,key=lambda t:t.rank).label) for c in clusters]
 
+def _mesh_group_supported(term,anchors):
+    # Generic words inside a substantive cluster cannot serve as a backdoor
+    # for unrelated MeSH. Require support from the explicit facet if present.
+    specific=[t for t in anchors if role(t.label)]
+    return any(mesh_supported(term,t) for t in (specific or anchors))
+
+
 def _best_group(term,groups,threshold=.55):
     candidates=[]
     for i,g in enumerate(groups):
         if not g.eligible or not g.items:
             continue
         anchors=[t for t in g.items if t.kind=="tiab"] or g.items
-        if any(conflicts(term,t) for t in anchors):
+        if any(conflicts(term,t) for t in g.items):
             continue
-        if term.kind=="mh" and not any(mesh_supported(term,t) for t in anchors):
+        if term.kind=="mh" and not _mesh_group_supported(term,anchors):
             continue
         scores=[affinity(term,t) for t in anchors]
         score=.65*max(scores)+.35*sum(scores)/len(scores)
@@ -230,7 +237,7 @@ def check_concept_integrity(groups):
         if not anchors:
             raise ValueError(f"Concept integrity check failed: {g.label!r} has no TIAB anchor.")
         for t in g.items:
-            if t.kind=="mh" and not any(mesh_supported(t,a) for a in anchors):
+            if t.kind=="mh" and not _mesh_group_supported(t,anchors):
                 raise ValueError(f"Concept integrity check failed: unsupported MeSH {t.label!r} in {g.label!r}.")
 
 
