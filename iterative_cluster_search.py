@@ -1,4 +1,4 @@
-"""Simple expanding ranked vocabulary search. No block selection or OR fallback."""
+"""Expanding ranked vocabulary with at most four stable concept blocks."""
 from dataclasses import dataclass, field
 from copy import deepcopy
 from functools import lru_cache
@@ -9,9 +9,11 @@ from semantic_ranking import _unit, _dot
 from query_redundancy import plausible_subsumption
 from seed_recall import query_for, SearchError, BudgetReached
 
-ENGINE_VERSION="4.0 — iterative ranked clustering"
+ENGINE_VERSION="4.1 — adaptive concept clusters"
 HIT_CAP=7500
 MAX_ROUNDS=8
+MAX_CLUSTERS=4
+MIN_CLUSTERS=2
 MAX_REDUNDANCY_CHECKS=100
 
 @dataclass
@@ -27,6 +29,8 @@ class Attempt:
     filtered: list = field(default_factory=list)
     mode: str = ""
     warning: str = ""
+    stage: str = ""
+    omitted: list = field(default_factory=list)
 
 @dataclass
 class IterationResult:
@@ -127,7 +131,7 @@ def _deduplicate(terms,probe,pair_cache,question="",encoder=None):
             t.forms=tuple(f for f in t.forms if f'"{f}"[tiab]' in retained)
     return [t for t in terms if t.forms],removed
 
-def cluster_terms(terms):
+def _natural_clusters(terms):
     """Joint TIAB+MeSH constrained average-linkage clustering.
     Choose a cut by silhouette among feasible partitions with >=2 clusters.
     Never force dissimilar or explicitly incompatible terms into one block.
@@ -192,17 +196,133 @@ def cluster_terms(terms):
         groups.append(Group(items,items[0].label))
     return sorted(groups,key=lambda g:(min(t.rank for t in g.items),g.label))
 
+def _key(t):
+    return t.kind,t.label
+
+def _priority(g):
+    # Stable hybrid-rank evidence, with modest support for coherent vocabulary.
+    ranks=[t.rank for t in g.items]
+    return (sum(1/(5+r) for r in ranks),-min(ranks),len(ranks))
+
+def cluster_terms(terms,max_clusters=MAX_CLUSTERS,previous=None,
+                  question="",encoder=None,audit=None):
+    """Retain at most max_clusters coherent concept cores. On later rounds,
+    match the existing cores to the expanded ranked vocabulary; never create
+    a new AND block simply because a new term has appeared. When reducing k,
+    reassign omitted core terms only when supported by a remaining concept.
+    """
+    if not terms:
+        return []
+    max_clusters=max(1,min(MAX_CLUSTERS,max_clusters))
+    facets=parse_facets(question)
+    ass=assign_facets(terms,facets,encoder) if facets else [None]*len(terms)
+    facet_of={_key(t):a for t,a in zip(terms,ass)}
+    current={_key(t):t for t in terms}
+    if previous:
+        cores=[Group([current[_key(t)] for t in g.items if _key(t) in current],g.label)
+               for g in previous]
+        cores=[g for g in cores if g.items]
+        if not cores:
+            cores=_natural_clusters(terms)
+    else:
+        cores=_natural_clusters(terms)
+    def facet(g):
+        counts={}
+        for t in g.items:
+            a=facet_of.get(_key(t))
+            if a is not None:
+                counts[a]=counts.get(a,0)+1
+        if not counts:
+            return None
+        return max(counts,key=lambda a:(counts[a],-a))
+    # Keep explicit relationship concepts if they are represented. Other
+    # clusters compete on hybrid ranks and number of relevant alternatives.
+    ordered=sorted(cores,key=_priority,reverse=True)
+    kept=[]
+    for a in range(len(facets)):
+        matches=[g for g in ordered if facet(g)==a]
+        if matches and len(kept)<max_clusters:
+            kept.append(matches[0])
+    for g in ordered:
+        if len(kept)>=max_clusters:
+            break
+        if g not in kept:
+            # Do not make two obligatory blocks from one explicit concept.
+            a=facet(g)
+            if a is not None and any(facet(h)==a for h in kept):
+                continue
+            kept.append(g)
+    if not kept:
+        return []
+    # Fixed representatives avoid gradual semantic drift through chains of
+    # newly assigned words. Existing memberships are preserved when possible.
+    anchors=[]
+    for g in kept:
+        ranked=sorted(g.items,key=lambda t:(-sum(_similarity(t,u) for u in g.items)/len(g.items),t.rank,t.kind))
+        anchors.append(ranked[:min(4,len(ranked))])
+    assigned={_key(t) for g in kept for t in g.items}
+    for t in sorted(terms,key=lambda t:(t.rank,t.kind!="tiab",t.label)):
+        if _key(t) in assigned:
+            continue
+        scores=[]
+        for j,g in enumerate(kept):
+            a,b=facet_of.get(_key(t)),facet(g)
+            if a is not None and b is not None and a!=b:
+                continue
+            if any(conflicts(t,u) for u in g.items):
+                continue
+            sims=[_similarity(t,u) for u in anchors[j]]
+            linked=any(_link(t,u) for u in g.items)
+            score=.55*max(sims)+.45*sum(sims)/len(sims)
+            if linked:
+                score=1.
+            # A term cannot enter a block solely because it occurs in the
+            # same seeds. Require a direct concept link or strong similarity.
+            if linked or (max(sims)>=.60 and score>=.52):
+                scores.append((score,j))
+        scores.sort(reverse=True)
+        if scores and (len(scores)==1 or scores[0][0]-scores[1][0]>=.07):
+            kept[scores[0][1]].items.append(t)
+            assigned.add(_key(t))
+        elif audit is not None:
+            audit.append({"Type":t.kind.upper(),"Rank":t.rank,"Term":t.label,
+                          "Reason":"No sufficiently clear match to a retained concept block"})
+    for g in kept:
+        g.items.sort(key=lambda t:(t.rank,t.kind!="tiab",t.label))
+    return sorted(kept,key=lambda g:(min(t.rank for t in g.items),g.label))
+
 def run_iterations(text_rows,mesh_rows,pmids,probe,encoder=None,metadata=None,
                    question="",progress=None,max_rounds=MAX_ROUNDS):
-    """Use exact ranked prefixes; rebuild every iteration from scratch.
-    Stop only at full seed recall AND <=7500 unrestricted hits, or a bound.
-    Every resulting cluster is AND-linked, never selected away post hoc."""
+    """Rank prefixes expand 30/10, 40/15, ...; retain existing concept
+    cores, reduce k if recall is incomplete, reassign or omit outliers.
+    Each full AND query is measured; no global OR fallback."""
     target=frozenset(str(p) for p in pmids)
     out=IterationResult(target)
     metadata=metadata or {}
     vectors={}
     pair_cache={}
     previous=None
+    previous_groups=None
+    def measure(i,nt,nm,groups,removed,filtered,omitted,mode,stage):
+        q=query_for([g.clauses() for g in groups])
+        total=probe.count(q)
+        found=probe.matching(q,target) if target and total else frozenset()
+        ids=" OR ".join(x+"[uid]" for x in sorted(target))
+        warning="PubMed query warning" if _warned(probe,q) or (target and _warned(probe,f"({q}) AND ({ids})")) else ""
+        attempt=Attempt(i+1,nt,nm,groups,q,found,total,removed,filtered,mode,warning,stage,omitted)
+        out.attempts.append(attempt)
+        if 0<total<=HIT_CAP and not warning:
+            score=(len(found),len(groups)>=MIN_CLUSTERS,sum(len(g.clauses()) for g in groups),-i)
+            if out.best is None or score>(len(out.best.found),len(out.best.groups)>=MIN_CLUSTERS,sum(len(g.clauses()) for g in out.best.groups),1-out.best.iteration):
+                out.best=attempt
+            if target and found==target:
+                out.best=attempt
+                out.status="complete"
+                out.message="All verified seeds retrieved within the hit cap."
+            elif not target:
+                out.status="unverified"
+                out.message="Hit cap checked; no verified seed IDs available."
+        return attempt
     try:
         for i in range(max_rounds):
             nt,nm=min(30+10*i,len(text_rows)),min(10+5*i,len(mesh_rows))
@@ -212,7 +332,7 @@ def run_iterations(text_rows,mesh_rows,pmids,probe,encoder=None,metadata=None,
             previous=(nt,nm)
             if progress:
                 progress(i+1,nt,nm)
-            mode="semantic + lexical average linkage" if encoder is not None else "lexical fallback"
+            mode="semantic + lexical average linkage with stable concept cores" if encoder is not None else "lexical fallback"
             try:
                 terms,filtered=_prepare(text_rows[:nt],mesh_rows[:nm],encoder,metadata,vectors)
             except Exception as exc:
@@ -222,30 +342,36 @@ def run_iterations(text_rows,mesh_rows,pmids,probe,encoder=None,metadata=None,
             if not terms:
                 continue
             terms,removed=_deduplicate(terms,probe,pair_cache,question,encoder)
-            groups=cluster_terms(terms)
+            omitted=[]
+            groups=cluster_terms(terms,previous=previous_groups,question=question,encoder=encoder,audit=omitted)
             if not groups:
                 continue
-            q=query_for([g.clauses() for g in groups])
-            total=probe.count(q)
-            found=probe.matching(q,target) if target and total else frozenset()
-            ids=" OR ".join(x+"[uid]" for x in sorted(target))
-            warning="PubMed query warning" if _warned(probe,q) or (target and _warned(probe,f"({q}) AND ({ids})")) else ""
-            attempt=Attempt(i+1,nt,nm,groups,q,found,total,removed,filtered,mode,warning)
-            out.attempts.append(attempt)
-            # Warnings may reflect invalid phrases: don't certify these.
-            if 0<total<=HIT_CAP and not warning:
-                score=(len(found),sum(len(g.clauses()) for g in groups),-i)
-                if out.best is None or score>(len(out.best.found),sum(len(g.clauses()) for g in out.best.groups),1-out.best.iteration):
-                    out.best=attempt
-                if target and found==target:
-                    out.best=attempt
-                    out.status="complete"
-                    out.message="All verified seeds retrieved within the hit cap."
+            attempt=measure(i,nt,nm,groups,removed,filtered,omitted,mode,"Expand vocabulary" if i else "Initial clustering")
+            if out.status in ("complete","unverified"):
+                break
+            # Too few known-item hits: try fewer concept blocks in the SAME
+            # vocabulary round; do not add another obligatory cluster.
+            # Keep at least two separate concepts in a multi-concept search.
+            # If a candidate is already above the cap, reducing AND blocks
+            # is generally counterproductive; continue with ranked expansion.
+            while len(groups)>MIN_CLUSTERS and attempt.found!=target and attempt.total<=HIT_CAP:
+                omitted=[]
+                reduced=cluster_terms(terms,max_clusters=len(groups)-1,previous=groups,
+                                      question=question,encoder=encoder,audit=omitted)
+                if len(reduced)>=len(groups) or len(reduced)<MIN_CLUSTERS:
                     break
-                if not target:
-                    out.status="unverified"
-                    out.message="Hit cap checked; no verified seed IDs available."
+                groups=reduced
+                attempt=measure(i,nt,nm,groups,removed,filtered,omitted,mode,"Reduce clusters")
+                if out.status in ("complete","unverified"):
                     break
+            if out.status in ("complete","unverified"):
+                break
+            # Preserve the last reduced set of concepts for the next prefix.
+            # If that reduction crossed the cap, prefer the latest within-cap
+            # partition from this round instead.
+            same_round=[a for a in out.attempts if a.iteration==i+1 and a.total<=HIT_CAP and not a.warning]
+            previous_groups=(max(same_round,key=lambda a:(len(a.found),-len(a.groups))).groups
+                             if same_round else groups)
         else:
             out.message=f"Iteration limit ({max_rounds}) reached."
         if out.status!="complete" and target:
