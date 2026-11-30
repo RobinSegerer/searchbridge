@@ -84,7 +84,6 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
     for idx,r in enumerate(candidates):
         w=r["words"]
         v=vectors[1+len(anchors)+idx] if vectors else ()
-        full=_dot(v,vectors[0]) if vectors else 0.
         scores=[]
         for j,a in enumerate(aw):
             sim=_dot(v,vectors[1+j]) if vectors else 0.
@@ -92,7 +91,7 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
             exact=w==a
             # An entire anchor or a multiword subphrase is evidence; a lone
             # shared word in a phrase is not enough unless embeddings agree.
-            lexical=exact or (bool(a) and a<=w) or (len(w)>=2 and w<=a)
+            lexical=exact or (bool(a) and a<=w) or (len(w)>=2 and w<=a) or (r["kind"]=="mh" and bool(w) and w<=a)
             eligible=lexical or sim>=.59 or (overlap>=.34 and sim>=.44)
             if len(anchors)==1 and not vectors and w<=qwords:
                 eligible=True
@@ -162,6 +161,8 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
         if clauses:
             blocks.append(clauses)
             labels.append(anchor)
+    if extra:
+        notes.append(f"{len(extra)} additional relevant candidates are listed in the relevance audit but not automatically AND-linked or included beyond the per-block limits.")
     for r in extra:
         audit.append({"Concept":"Additional candidate","Term":r["label"],"Clause":" OR ".join(f'"{f}"[{r["kind"]}]' for f in r["forms"]),
                       "Type":r["kind"].upper(),"Relevance":round(r["relevance"],3),"Documents":r["docs"],"Included":False})
