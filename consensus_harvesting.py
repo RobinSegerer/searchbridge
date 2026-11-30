@@ -12,8 +12,13 @@ from server_secrets import secret
 from auto_query import group_text
 from seed_recall import PubMedProbe
 from cluster_validation import build_plan, validate_plan
+from concept_similarity import load_mesh_metadata
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
+
+@st.cache_data(ttl=86400, max_entries=24, show_spinner=False)
+def _mesh_concept_metadata(labels):
+    return load_mesh_metadata(labels)
 
 @st.cache_resource(show_spinner=False)
 def _consensus_encoder():
@@ -277,9 +282,9 @@ def render():
 
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
-    st.caption("Cluster the top 40 ranked TIAB term families using hierarchical average linkage; assign MeSH by similarity, test every OR block and select AND-compatible blocks by actual PubMed seed coverage.")
+    st.caption("Cluster the top 40 ranked TIAB term families using hybrid similarity and concept constraints. Assign MeSH with thesaurus evidence, merge redundant concepts, and validate AND-compatible blocks in PubMed.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    sig=("cluster-validation-v1",question,tuple(sorted(target)))
+    sig=("cluster-validation-v2",question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
         st.session_state.pop("consensus_recall_result",None)
         st.session_state.pop("consensus_cluster_plan",None)
@@ -294,7 +299,10 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
                 encoder=_consensus_encoder()
             except EmbeddingError:
                 encoder=None
-            plan=build_plan(text_rows,mesh_rows,encoder)
+            metadata,metadata_errors=_mesh_concept_metadata(tuple(r["Term"] for r in mesh_rows[:60])) if mesh_rows else ({},[])
+            plan=build_plan(text_rows,mesh_rows,encoder,mesh_metadata=metadata)
+            if metadata_errors:
+                plan.notes.append("NLM MeSH metadata lookup incomplete: "+", ".join(metadata_errors)+". Unconfirmed descriptors are assigned conservatively.")
         if not plan.groups:
             st.warning("No usable harvested terms.")
             return
@@ -314,8 +322,10 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
     if plan is None or result is None:
         return
     st.caption("Clustering: "+plan.mode+". Similarity is not proof of synonymy; review the blocks before use.")
+    for note in plan.notes:
+        st.info(note)
     a,b,c=st.columns(3)
-    a.metric("All clusters AND · seeds",f"{len(result.initial_found)}/{len(target)}" if target and result.initial_verified else "Not verified")
+    a.metric("Candidate clusters AND · seeds",f"{len(result.initial_found)}/{len(target)}" if target and result.initial_verified else "Not verified")
     b.metric("Final seed recall",f"{len(result.found)}/{len(target)} ({100*len(result.found)/len(target):.1f}%)" if result.verified and target else "Not verified")
     c.metric("Final PubMed hits",f"{result.total:,}" if result.total is not None else "Not verified")
     if result.verified and result.found==target:
@@ -338,7 +348,8 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         def highlight(row):
             status=row["Status"]
             color=("#dcefe2" if status=="AND-compatible (selected)" else
-                   "#fff0cc" if status=="OR fallback (selected)" else
+                   "#fff0cc" if status in ("OR fallback (selected)","Supplementary MeSH (OR fallback)") else
+                   "#e8e8e8" if status=="Supplementary MeSH (review)" else
                    "#f6dddd" if status=="Would exclude seeds" else "")
             return ["background-color: "+color+"; color: #202020" if color else "" for _ in row]
         st.dataframe(rows.style.apply(highlight,axis=1),hide_index=True,use_container_width=True,
@@ -352,13 +363,13 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
             st.warning("No assigned MeSH is present in the selected strategy. MeSH-containing blocks that exclude seeds are not forced into the AND query.")
         st.code(result.query,language="text")
         st.download_button("Download PubMed search string",result.query,"consensus_cluster_query.txt",key="consensus_recall_download")
-    with st.expander("Initial query: all clusters AND"):
+    with st.expander("Initial query: candidate clusters AND"):
         st.code(result.initial_query,language="text")
     with st.expander("Cluster membership and vocabulary"):
         membership=[{"Block":i+1,"Concept":g.label,"Term":t.label,"Type":t.kind.upper(),
                      "Harvest rank":t.rank,"Documents":t.docs,
                      "Search forms":" OR ".join(t.clauses()),
-                     "Selected":i in result.selected,"Added during recovery":t.label in g.expanded}
+                     "Selected":i in result.selected,"AND candidate":g.eligible,"Added during recovery":t.label in g.expanded}
                     for i,g in enumerate(result.groups) for t in g.items]
         st.dataframe(membership,hide_index=True,use_container_width=True)
         download("Download cluster membership",membership,"consensus_cluster_membership.csv")
