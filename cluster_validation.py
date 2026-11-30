@@ -8,7 +8,9 @@ from semantic_ranking import _unit
 from concept_similarity import (similarity as affinity, strong_link, conflicts,
                                 mesh_supported, normalized, role)
 
-CLUSTER_ENGINE_VERSION = "3.1 — constrained concept merge"
+from query_redundancy import simplify
+
+CLUSTER_ENGINE_VERSION = "3.2 — verified redundancy cleanup"
 
 @dataclass
 class Vocabulary:
@@ -65,6 +67,11 @@ class Validation:
     warnings: list = field(default_factory=list)
     diagnostic_status: str = "not_started"
     verified: bool = False
+    redundancy_rows: list = field(default_factory=list)
+    redundancy_status: str = "not_started"
+    redundancy_message: str = ""
+    original_final_query: str = ""
+    final_blocks: list = field(default_factory=list)
 
 def vocabulary(rows,kind):
     out=[]
@@ -245,7 +252,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
     """All seed-covering blocks are AND-compatible by set intersection.
     If no block covers all seeds, recover using the OR union, explicitly
     labelled a fallback. Extend the vocabulary only if the entire union misses
-    known items. No term removal or PMID insertion."""
+    known items. Only proven redundant TIAB phrases may be removed after full validation; no PMID insertion."""
     import copy
     groups=copy.deepcopy(plan.groups)
     target=frozenset(str(p) for p in pmids)
@@ -379,13 +386,25 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
         if out.status=="incomplete":
             out.message+=" Some verified seeds remain missing after bounded expansion."
         if out.found:
-            # The chosen query is immutable; term necessity is diagnostic.
+            # Clean only structurally subsumed TIAB phrases, not seed-only
+            # redundancies; keep all original cluster membership for audit.
             if out.selection=="AND":
                 blocks=[groups[i].clauses() for i in out.selected]
                 labels=[groups[i].label for i in out.selected]
             else:
                 blocks=[list(dict.fromkeys(c for i in out.selected for c in groups[i].clauses()))]
                 labels=["OR fallback"]
+            out.original_final_query=out.query
+            if out.status=="complete" and out.selection=="AND":
+                cleanup=simplify(blocks,target,probe,out.found,out.total)
+                out.redundancy_rows=cleanup.rows
+                out.redundancy_status=cleanup.status
+                out.redundancy_message=cleanup.message
+                blocks=cleanup.blocks
+                # Each accepted change was tested against the full original
+                # count and exact seed set. No further requests required.
+                out.query=query_for(blocks)
+            out.final_blocks=blocks
             diag=diagnose(Draft(blocks,labels,[],plan.mode),target,probe)
             out.term_rows=diag.terms
             out.diagnostic_status=diag.status
