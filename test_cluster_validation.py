@@ -148,5 +148,40 @@ class TestClusterValidation(unittest.TestCase):
         self.assertIn('"secular trends"[tiab]',r.query)
         self.assertEqual(len(r.selected),2)
 
+    def test_actual_reported_harvest_structure(self):
+        from cluster_validation import check_concept_integrity, CLUSTER_ENGINE_VERSION
+        from concept_similarity import role
+        labels=["intelligence test*","intelligence test* score*","intelligence",
+                "intelligence scores","mean intelligence test","average intelligence",
+                "general intelligence","test* score*","test* score change*",
+                "iq test score*","score change*","iq score*","mean iq score*",
+                "iq test*","iq tests measure","standardization samples","standardized test*",
+                "assess*","tests measure","generational iq test","iq","analyses revealed",
+                "analyses","empirical","indicators","flynn effect*","flynn","iq trends",
+                "trend*","decreas*","declin*","points per decade","per decade",
+                "recent evidence suggests","recent","secular trend*","ability level*",
+                "abilit*","cognitive","generational"]
+        mesh=["Intelligence Tests","Intelligence","Software","Cohort Studies",
+              "Longitudinal Studies","Environment","Cognition","Austria","Germany",
+              "Switzerland","Birth Cohort","Body Height","Capital Punishment",
+              "Denmark","Educational Status","Education, Special",
+              "Gene-Environment Interaction","Intellectual Disability",
+              "Language","Racial Groups","Sex Factors"]
+        class MisleadingEncoder:
+            def embed(self,labels,batch_size=32):
+                # Even identical embeddings cannot override explicit concept
+                # conflicts or admit a role-incompatible MeSH assignment.
+                for label in labels:
+                    yield (1.,0.)
+        p=build_plan([row(x) for x in labels],[row(x) for x in mesh],MisleadingEncoder(),
+                     mesh_metadata={"Software":{"scope":"Computer programs"}})
+        check_concept_integrity(p.groups)
+        iq_groups=[g for g in p.groups if any(role(t.label)=="intelligence" for t in g.items)]
+        self.assertEqual(len(iq_groups),1)
+        self.assertIn("iq",{t.label for t in iq_groups[0].items})
+        self.assertIn("intelligence",{t.label for t in iq_groups[0].items})
+        self.assertNotIn("Software",{t.label for t in iq_groups[0].items})
+        self.assertNotIn("generational iq test",{t.label for t in iq_groups[0].items})
+        self.assertTrue(CLUSTER_ENGINE_VERSION.startswith("3.1"))
 if __name__=="__main__":
     unittest.main()
