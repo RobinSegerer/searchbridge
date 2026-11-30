@@ -31,7 +31,7 @@ class TestIterations(unittest.TestCase):
         p=SetProbe(sets)
         r=run_iterations(t,m,{"1","2"},p,Encoder())
         self.assertEqual(r.status,"complete")
-        self.assertEqual([(a.tiab,a.mesh) for a in r.attempts],[(30,10),(40,15)])
+        self.assertEqual([(a.tiab,a.mesh) for a in r.attempts],[(30,10),(40,15)], [(a.query,a.found,a.total) for a in r.attempts])
         self.assertEqual(r.attempts[0].found,{"1"})
         self.assertEqual(r.best.found,{"1","2"})
         self.assertEqual(r.best.iteration,2)
