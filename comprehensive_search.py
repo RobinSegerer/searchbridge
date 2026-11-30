@@ -42,7 +42,8 @@ ANCHOR_ALIASES=[
     (r"\bdepression\b|\bdepressiv\w*\b","depression; depressive symptoms; depressive disorder"),
 ]
 TREND=re.compile(r"\b(?:jahrzehnt\w*|jahre[n]?|abgenommen|zugenommen|rückgang|anstieg|zeittrend\w*|zeitlich\w*|historisch\w*|generation\w*|decade\w*|secular trend\w*|cohort trend\w*|over time|historical trend\w*|generational change)\b",re.I)
-TREND_ANCHOR="secular trends; Flynn effect; reverse Flynn effect; cohort differences; generational differences; historical change; score changes; time trends; birth cohort; longitudinal trends; decline; increase"
+TREND_ANCHOR="secular trends; Flynn effect; reverse Flynn effect; cohort differences; cohort effects; generational differences; historical change; score changes; time trends; birth cohort; longitudinal trends; score decline; score increase"
+EXPLANATION_ANCHOR="explanations; determinants; causes; causal mechanisms; causal pathways; environmental influences; explanatory factors; contributing factors"
 EXPLANATION=re.compile(r"^\s*(?:welche erklärung\w*|was sind (?:die )?ursachen|warum|what explanations|what causes|why|which explanations|what factors explain|how can .* be explained)\b",re.I)
 EVIDENCE=re.compile(r"^\s*(?:was sagen|was zeigen|welche ergebnisse|what do .* (?:show|say|suggest)|what does .* (?:show|say|suggest)|what evidence)\b",re.I)
 
@@ -59,6 +60,7 @@ def question_anchors(question):
     trend=bool(TREND.search(main))
     for s in sentences or [main]:
         if EXPLANATION.search(s):
+            optional.append(EXPLANATION_ANCHOR)
             continue
         if s!=main and EVIDENCE.search(s):
             optional.append(_alias(s))
@@ -226,9 +228,9 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
     if not any("[mh]" in c for b in blocks for c in b):
         notes.append("No relevant assigned MeSH descriptor could be integrated. Review the MeSH table; unrelated headings are not forced into the strategy.")
     if not vectors:
-        notes.append("Semantic matching unavailable; lexical relevance only. Synonyms may be missed.")
+        notes.append("Semantic matching unavailable; lexical relevance and limited bilingual aliases only. Synonyms may be missed.")
     if optional_anchors:
-        notes.append("Evidence follow-up questions are treated as supplementary searches rather than mandatory AND filters. Generic requests for explanations are not forced into the main query.")
+        notes.append("Evidence follow-up questions are treated as supplementary searches rather than mandatory AND filters. Explanatory follow-ups are optional and are not forced into the main query.")
     return Draft(blocks,labels,audit,mode,notes,supplementary)
 
 def diagnose(draft,pmids,probe):
