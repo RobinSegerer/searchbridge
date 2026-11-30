@@ -4,7 +4,7 @@ search clauses. Curated abbreviation expansions are local and extensible.
 """
 import json
 import re
-from collections import defaultdict
+from functools import lru_cache
 import requests
 from auto_query import content_words
 from semantic_ranking import _dot
@@ -19,6 +19,7 @@ TREND=re.compile(r"\b(?:flynn|secular|generational|cohort (?:effect|difference|t
 INTELLIGENCE=re.compile(r"\b(?:iqs?|intelligence(?: quotient)?)\b",re.I)
 # A temporal modifier changes the search role, even if the construct word
 # is shared. A pure IQ measurement term should not absorb a Flynn term.
+@lru_cache(maxsize=8192)
 def role(label):
     if TREND.search(label):
         return "temporal"
@@ -29,6 +30,7 @@ def role(label):
         return "intelligence"
     return ""
 
+@lru_cache(maxsize=8192)
 def normalized(label):
     text=label.casefold()
     for short,long in ABBREVIATIONS.items():
