@@ -56,7 +56,7 @@ def _similarity(a,b):
     lex=len(x&y)/max(1,len(x|y))
     if a.vector and b.vector:
         sem=max(0.,_dot(a.vector,b.vector))
-        return max(lex,.85*sem+.15*lex)
+        return max(lex,sem)
     return lex
 
 def _warned(probe,q):
@@ -168,8 +168,6 @@ def cluster_terms(terms):
     # Keep the most coherent feasible cut; favor a smaller number of
     # substantive blocks modestly, without forcing unrelated merges.
     while len(clusters)>1:
-        if len(clusters)<=8:
-            choices.append((silhouette(clusters)-.012*len(clusters),deepcopy(clusters)))
         best=(-1.,-1,-1)
         for i,a in enumerate(clusters):
             for j in range(i+1,len(clusters)):
@@ -179,6 +177,10 @@ def cluster_terms(terms):
                     if score>best[0]:
                         best=(score,i,j)
         score,i,j=best
+        # Do not let duplicated lexical families inflate silhouette and
+        # split near-identical semantic clusters (including TIAB vs MeSH).
+        if len(clusters)<=8 and (score<.82 or len(clusters)==2):
+            choices.append((silhouette(clusters)-.012*len(clusters),deepcopy(clusters)))
         if score<.42 or len(clusters)==2:
             break
         clusters[i].extend(clusters[j]); del clusters[j]
