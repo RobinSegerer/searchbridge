@@ -41,7 +41,7 @@ ANCHOR_ALIASES=[
     (r"\bgedächtnis\b|\bmemory\b","memory; memory performance; Gedächtnis"),
     (r"\bdepression\b|\bdepressiv\w*\b","depression; depressive symptoms; depressive disorder"),
 ]
-TREND=re.compile(r"\b(?:jahrzehnt\w*|jahre[n]?|abgenommen|zugenommen|rückgang|anstieg|zeittrend\w*|zeitlich\w*|historisch\w*|generation\w*|decade\w*|secular trend\w*|declin\w*|increas\w*|cohort trend\w*|over time|historical trend\w*|generational change)\b",re.I)
+TREND=re.compile(r"\b(?:jahrzehnt\w*|jahre[n]?|abgenommen|zugenommen|rückgang|anstieg|zeittrend\w*|zeitlich\w*|historisch\w*|generation\w*|decade\w*|secular trend\w*|cohort trend\w*|over time|historical trend\w*|generational change)\b",re.I)
 TREND_ANCHOR="secular trends; Flynn effect; reverse Flynn effect; cohort differences; generational differences; historical change; score changes; time trends; birth cohort; longitudinal trends; decline; increase"
 EXPLANATION=re.compile(r"^\s*(?:welche erklärung\w*|was sind (?:die )?ursachen|warum|what explanations|what causes|why|which explanations|what factors explain|how can .* be explained)\b",re.I)
 EVIDENCE=re.compile(r"^\s*(?:was sagen|was zeigen|welche ergebnisse|what do .* (?:show|say|suggest)|what does .* (?:show|say|suggest)|what evidence)\b",re.I)
@@ -67,11 +67,8 @@ def question_anchors(question):
             trend=True
         # Explicit aliases identify the substantive construct, not a question
         # about the construct's direction of change.
-        expanded=_alias(s)
-        if expanded!=s:
-            topical.append(expanded)
-        else:
-            topical.extend(suggest_concepts(s))
+        for part in suggest_concepts(s):
+            topical.append(_alias(part))
     topical=list(dict.fromkeys(t for t in topical if content_words(t)))
     if trend and topical:
         topical.append(TREND_ANCHOR)
