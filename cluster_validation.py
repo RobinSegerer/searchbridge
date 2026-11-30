@@ -43,6 +43,7 @@ class Validation:
     query: str = ""
     initial_query: str = ""
     initial_found: frozenset = frozenset()
+    initial_verified: bool = False
     found: frozenset = frozenset()
     total: int | None = None
     status: str = "not_tested"
@@ -120,8 +121,8 @@ def build_plan(text_rows,mesh_rows,encoder=None):
     mesh=vocabulary(mesh_rows,"mh")
     primary=text[:40]
     primary_mesh=mesh[:60]
-    reserve=text[40:300]+mesh[60:120]
-    all_terms=primary+primary_mesh+reserve
+    reserve=text[40:]+mesh[60:]
+    all_terms=primary+primary_mesh+reserve[:400]
     mode="average linkage (lexical)"
     if encoder is not None and all_terms:
         try:
@@ -192,6 +193,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
         out.initial_query=query_for([g.clauses() for g in groups])
         if target:
             out.initial_found=probe.matching(out.initial_query,target)
+            out.initial_verified=True
         for i in range(len(groups)):
             test_block(i)
         if not target:
@@ -201,6 +203,29 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             out.message="No verified PubMed seed IDs. No block can be certified as sufficient."
             return out
         complete=[i for i in range(len(groups)) if coverage[i]==target]
+        # Before accepting a broad OR fallback, try genuinely related reserve
+        # terms in a few near-complete concept blocks. This may recover a
+        # usable AND block without mixing unrelated clusters.
+        if not complete:
+            near=sorted((i for i,hits in coverage.items() if len(hits)>=.50*len(target)),
+                        key=lambda i:(-len(coverage[i]),i))[:4]
+            for i in near:
+                missing=target-coverage[i]
+                eligible=[]
+                for t in plan.reserve:
+                    if _best_group(t,groups)==i and t not in groups[i].items:
+                        eligible.append(t)
+                eligible.sort(key=lambda t:(-len(missing&{rank_to_pmid.get(r) for r in t.ranks}),t.rank,t.kind))
+                for t in eligible[:12]:
+                    if not missing:
+                        break
+                    if not probe.matching(query_for([t.clauses()]),missing):
+                        continue
+                    groups[i].items.append(t)
+                    groups[i].expanded.append(t.label)
+                    test_block(i)
+                    missing=target-coverage[i]
+            complete=[i for i in range(len(groups)) if coverage[i]==target]
         if not complete:
             # Recover missing seeds across the whole vocabulary, not by
             # artificial OR additions to unrelated concept blocks.
@@ -262,6 +287,14 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
     except (BudgetReached,SearchError) as exc:
         out.status="partial"
         out.message=str(exc)
+        # Retain a previously verified initial query rather than report a
+        # nonexistent final strategy when validation is interrupted.
+        if not out.query and out.initial_verified:
+            out.query=out.initial_query
+            out.found=out.initial_found
+            out.verified=True
+            out.selection="unverified draft"
+            out.selected=[]
     finally:
         make_rows()
         out.calls=getattr(probe,"calls",0)
