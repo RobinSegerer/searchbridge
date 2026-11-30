@@ -11,7 +11,7 @@ import streamlit as st
 from server_secrets import secret
 from auto_query import group_text
 from seed_recall import PubMedProbe
-from cluster_validation import build_plan, validate_plan
+from cluster_validation import build_plan, validate_plan, CLUSTER_ENGINE_VERSION
 from concept_similarity import load_mesh_metadata
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
@@ -282,9 +282,10 @@ def render():
 
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
+    st.caption("Search engine: "+CLUSTER_ENGINE_VERSION)
     st.caption("Cluster the top 40 ranked TIAB term families using hybrid similarity and concept constraints. Assign MeSH with thesaurus evidence, merge redundant concepts, and validate AND-compatible blocks in PubMed.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    sig=("cluster-validation-v2",question,tuple(sorted(target)))
+    sig=(CLUSTER_ENGINE_VERSION,question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
         st.session_state.pop("consensus_recall_result",None)
         st.session_state.pop("consensus_cluster_plan",None)
@@ -300,7 +301,11 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
             except EmbeddingError:
                 encoder=None
             metadata,metadata_errors=_mesh_concept_metadata(tuple(r["Term"] for r in mesh_rows[:60])) if mesh_rows else ({},[])
-            plan=build_plan(text_rows,mesh_rows,encoder,mesh_metadata=metadata)
+            try:
+                plan=build_plan(text_rows,mesh_rows,encoder,mesh_metadata=metadata)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
             if metadata_errors:
                 plan.notes.append("NLM MeSH metadata lookup incomplete: "+", ".join(metadata_errors)+". Unconfirmed descriptors are assigned conservatively.")
         if not plan.groups:
