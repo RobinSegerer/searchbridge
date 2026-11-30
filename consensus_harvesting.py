@@ -300,7 +300,7 @@ def render():
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Search engine: "+CLUSTER_ENGINE_VERSION)
-    st.caption("Start with the top 30 TIAB and 10 MeSH terms. Remove verified redundancies, cluster jointly, OR within clusters, AND between all clusters. If the complete query misses seeds or exceeds 7,500 hits, repeat with 10 more TIAB and 5 more MeSH terms.")
+    st.caption("Start with 30 TIAB and 10 MeSH terms. Build at most four concept blocks. If seeds are missing, try fewer blocks and reassign or omit poorly matching terms; expand the ranked vocabulary by 10 TIAB and 5 MeSH per round. New terms extend existing concepts. The hit cap is 7,500.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
     sig=(CLUSTER_ENGINE_VERSION,question,tuple(sorted(target)),st.session_state.get("consensus_rank_signature"))
     if st.session_state.get("consensus_auto_signature")!=sig:
@@ -346,9 +346,9 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         st.success(result.message)
     else:
         st.warning(result.message or "No complete strategy verified.")
-    rows=[{"Iteration":a.iteration,"TIAB candidates":a.tiab,"MeSH candidates":a.mesh,
+    rows=[{"Iteration":a.iteration,"Stage":a.stage,"TIAB candidates":a.tiab,"MeSH candidates":a.mesh,
            "Clusters":len(a.groups),"Retained clauses":sum(len(g.clauses()) for g in a.groups),
-           "Redundancies removed":len(a.removed),"Filtered rows":len(a.filtered),
+           "Redundancies removed":len(a.removed),"Filtered rows":len(a.filtered),"Unassigned terms":len(a.omitted),
            "Seeds found":len(a.found) if target else None,"Verified seeds":len(target),
            "PubMed hits":a.total,"Within cap":0<a.total<=HIT_CAP,
            "Query warning":a.warning,"Clustering":a.mode,
@@ -371,19 +371,23 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
     shown=best or (result.attempts[-1] if result.attempts else None)
     if shown:
         st.markdown("#### Concept clusters")
-        st.caption(f"Iteration {shown.iteration}: all clusters are connected by AND. No post-hoc selection of blocks.")
+        st.caption(f"Iteration {shown.iteration}: at most four concept blocks, OR within each block and AND between them. Unassigned terms remain available for review.")
         membership=[{"Cluster":i+1,"Term":t.label,"Type":t.kind.upper(),"Hybrid rank":t.rank,
                      "Documents":t.docs,"Search forms":" OR ".join(t.clauses())}
                     for i,g in enumerate(shown.groups) for t in g.items]
         st.dataframe(membership,hide_index=True,use_container_width=True)
         download("Download cluster membership",membership,"consensus_cluster_membership.csv")
-        if shown.removed or shown.filtered:
-            with st.expander("Removed redundancies and filtered vocabulary"):
+        if shown.removed or shown.filtered or shown.omitted:
+            with st.expander("Removed redundancies and unassigned vocabulary"):
                 if shown.removed:
                     st.dataframe(shown.removed,hide_index=True,use_container_width=True)
                     download("Download redundancy audit",shown.removed,"consensus_redundancy.csv")
                 if shown.filtered:
                     st.dataframe(shown.filtered,hide_index=True,use_container_width=True)
+                if shown.omitted:
+                    st.caption("Terms without a sufficiently clear match to a retained concept block.")
+                    st.dataframe(shown.omitted,hide_index=True,use_container_width=True)
+                    download("Download unassigned terms",shown.omitted,"consensus_unassigned.csv")
         with st.expander("Per-paper seed recall",expanded=bool(target and shown.found!=target)):
             audit=[{"Rank":m["Rank"],"Title":m["Title"],"PMID":m["PMID"],
                     "Status":("Found" if str(m["PMID"]) in shown.found else "Missing") if str(m["PMID"]) in target else "Not verified"}
