@@ -105,13 +105,14 @@ class Result:
     calls: int = 0
     warnings: list = field(default_factory=list)
     block_coverage: list = field(default_factory=list)
+    precision_status: str = "not_started"
 
 
 def query_for(blocks):
     return "\nAND\n".join("("+ " OR ".join(x)+")" for x in blocks)
 
 
-def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batch=10):
+def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batch=10, refine=False):
     """Improve individual AND blocks; choose maximum verified seed gain, then
     minimum full-query hit count, then block hit count. Never insert IDs or
     discard concept blocks. Candidate order is pre-ranked for topical relevance.
@@ -127,18 +128,15 @@ def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batc
     out = Result(query_for(current), target=target)
     coverage = []
     tested = [set(b) for b in current]
-    candidate_hits = [{} for _ in current]
     try:
         out.baseline_found = out.found = probe.matching(out.query,target)
         out.baseline_total = out.total = probe.count(out.query)
         out.history.append({"Step":0,"Concept block":"","Added term":"","Recovered":len(out.found),
             "Reference set":len(target),"PubMed hits":out.total,"Block gain":0,"Query":out.query})
-        if out.found == target:
-            out.status = "complete"
-            return out
-        coverage = [probe.matching(query_for([b]),target) for b in current]
-        if frozenset.intersection(*coverage)!=out.found:
-            raise SearchError("PubMed block intersections disagree with full query.")
+        if out.found != target:
+            coverage = [probe.matching(query_for([b]),target) for b in current]
+            if frozenset.intersection(*coverage)!=out.found:
+                raise SearchError("PubMed block intersections disagree with full query.")
         # Every accepted OR addition must improve its own block by >=1 target.
         # At most len(target)*len(blocks) additions are therefore possible.
         while out.found != target:
@@ -209,14 +207,92 @@ def optimize(blocks, candidates, pmids, probe, rank_to_pmid=None, candidate_batc
                 break
         if out.found==target:
             out.status="complete"
+            if refine:
+                out.precision_status="running"
+                refine_query(current,candidates,target,probe,out)
+                out.precision_status="finished"
+                coverage=[target for _ in current]
     except BudgetReached as exc:
-        out.status="budget"
+        if out.found==target and out.total is not None:
+            out.status="complete"
+            out.precision_status="budget"
+        else:
+            out.status="budget"
         out.message=str(exc)
     except SearchError as exc:
-        out.status="error"
+        if out.found==target and out.total is not None:
+            out.status="complete"
+            out.precision_status="error"
+        else:
+            out.status="error"
         out.message=str(exc)
     finally:
         out.calls=getattr(probe,"calls",0)
         out.warnings=list(getattr(probe,"warnings",[]))
-        out.block_coverage=list(coverage)
+        out.block_coverage=[target for _ in current] if out.found==target and out.total is not None else list(coverage)
     return out
+
+
+def refine_query(current,candidates,target,probe,out,swap_limit=8):
+    """Lexicographic optimization under the hard full-seed-recall constraint.
+    Test every single-clause deletion, then bounded alternative replacements.
+    Never drop a dimension. Keep only measured improvements in unrestricted
+    hit count or, on ties, number/length of clauses. No global-optimum claim.
+    """
+    def objective(blocks,total):
+        return (total,sum(map(len,blocks)),sum(len(c) for b in blocks for c in b))
+    def trial(i,new,action,description,best):
+        proposed=[list(b) for b in current]
+        proposed[i]=list(dict.fromkeys(new))
+        if not proposed[i] or proposed[i]==current[i]:
+            return best
+        q=query_for(proposed)
+        if probe.matching(q,target)!=target:
+            return best
+        total=probe.count(q)
+        score=objective(proposed,total)
+        if score>=objective(current,out.total):
+            return best
+        if best is None or score<best[0]:
+            return (score,proposed,q,total,i,action,description)
+        return best
+    def accept(best):
+        _,proposed,q,total,i,action,description=best
+        current[:]=proposed
+        out.query,out.total,out.found=q,total,target
+        out.history.append({"Step":len(out.history),"Concept block":i+1,
+            "Added term":"","Action":action,"Changed term(s)":description,
+            "Recovered":len(target),"Reference set":len(target),
+            "PubMed hits":total,"Block gain":0,"Query":q})
+    def prune():
+        # Restart after each deletion; all accepted strategies remain verified.
+        while True:
+            best=None
+            for i,b in enumerate(current):
+                if len(b)<=1:
+                    continue
+                for j,term in enumerate(b):
+                    best=trial(i,b[:j]+b[j+1:],"Remove",term,best)
+            if best is None:
+                break
+            accept(best)
+    prune()
+    # Explore specific alternatives to the remaining broad terms. Candidate
+    # coverage is verified with ESearch before evaluating whole-query counts.
+    # Limit to the first eight distinct ranked alternatives per dimension.
+    while True:
+        best=None
+        for i,b in enumerate(current):
+            alternatives=list(dict.fromkeys(c.clause for c in candidates[i]
+                                            if c.clause not in b))[:swap_limit]
+            for alt in alternatives:
+                # Replacing an entire block can yield a particularly concise
+                # strategy if this single topical term covers all seeds.
+                best=trial(i,[alt],"Replace block"," OR ".join(b)+" → "+alt,best)
+                if len(b)>1:
+                    for j,old in enumerate(b):
+                        best=trial(i,b[:j]+[alt]+b[j+1:],"Replace",old+" → "+alt,best)
+        if best is None:
+            break
+        accept(best)
+        prune()
