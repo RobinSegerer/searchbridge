@@ -94,7 +94,7 @@ def draft_strategy(text_rows, mesh_rows, question="", encoder=None):
         if shared and (x<=y or y<=x):
             if min(len(x),len(y))>=2 or (min(len(x),len(y))==1 and max(len(x),len(y))<=3):
                 return max(.76,sim)
-        if sim>=.67 or (sim>=.52 and overlap>=.34 and shared):
+        if sim>=.60 or (sim>=.46 and overlap>=.34 and shared):
             return sim
         return 0.
     pools=[]
@@ -108,7 +108,7 @@ def draft_strategy(text_rows, mesh_rows, question="", encoder=None):
             pools.append([r])
     def group_score(p):
         kinds={r["kind"] for r in p}
-        return p[0]["rank_score"]+.10*(len(kinds)==2)+.025*min(4,len(p)-1)
+        return p[0]["rank_score"]+.16*(len(kinds)==2)+.055*min(6,len(p)-1)
     pools.sort(key=lambda p:(-group_score(p),p[0]["label"]))
     # Keep the strongest few independent concepts as a suggested AND query.
     # Do not blindly AND dozens of narrower or unrelated concepts.
@@ -126,6 +126,16 @@ def draft_strategy(text_rows, mesh_rows, question="", encoder=None):
             candidate=next((p for p in pools if contains(p,kind)),None)
             if candidate is not None and candidate not in main:
                 main.append(candidate)
+    # Include additional compatible phrases in the main OR blocks when the
+    # similarity is clear relative to the other main concepts. Preserve every
+    # remaining group as a separate suggestion rather than dropping it.
+    for p in list(pools):
+        if p in main:
+            continue
+        matches=sorted(((max(affinity(p[0],r) for r in q[:4]),i) for i,q in enumerate(main)),reverse=True)
+        if matches and matches[0][0]>=.60 and (len(matches)==1 or matches[0][0]-matches[1][0]>=.08):
+            main[matches[0][1]].extend(p)
+            pools.remove(p)
     blocks=[]; labels=[]; audit=[]; additional=[]
     for p in pools:
         included=p in main
