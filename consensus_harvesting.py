@@ -258,7 +258,7 @@ def render():
                "Documents":r["Documents"],"Score":r["Score"],
                "Consensus ranks":r["Consensus ranks"]} for r in text_rows]
         st.dataframe(view,hide_index=True,use_container_width=True,height=320)
-        st.caption(f"{len(view)} ranked term families; rare terms remain available to the optimizer.")
+        st.caption(f"{len(view)} ranked term families; this ranking is the direct input to the search builder.")
         download("Download title / abstract terms",view,"consensus_terms.csv")
     with mesh_tab:
         if mesh_rows:
@@ -269,14 +269,14 @@ def render():
             download("Download MeSH terms",view,"consensus_mesh.csv")
         else:
             st.info("No assigned MeSH descriptors found for the matched papers.")
-    render_auto(q,papers,2.0,min(2,len(papers)),mesh,matches)
+    render_auto(q,papers,text_rows,mesh_rows,matches)
 
 
-def render_auto(question,papers,title_weight,min_df,mesh,matches):
+def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
-    st.caption("Build a comprehensive question-relevant search with TIAB and assigned MeSH. PubMed tests seed coverage and term necessity; it does not shorten the strategy.")
+    st.caption("Build directly from the ranked TIAB and MeSH tables above. PubMed tests seed coverage and term necessity; it does not shorten the strategy.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    sig=("comprehensive-v2",question,tuple(sorted(target)))
+    sig=("harvest-direct-v3",question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
         st.session_state.pop("consensus_recall_result",None)
         st.session_state.pop("consensus_comprehensive_draft",None)
@@ -286,22 +286,14 @@ def render_auto(question,papers,title_weight,min_df,mesh,matches):
     if button:
         st.session_state.pop("consensus_recall_result",None)
         st.session_state.pop("consensus_comprehensive_draft",None)
-        corpus=[dict(p) for p in papers]
-        for m in matches:
-            rank=int(m["Rank"])
-            if 1<=rank<=len(corpus):
-                for field,label in (("title","PubMed title"),("abstract","PubMed abstract")):
-                    if m.get(label):
-                        corpus[rank-1][field]=m[label]
-        with st.spinner("Selecting and grouping question-relevant vocabulary…"):
-            grouped=group_text(rank_terms(corpus,"Title + abstract",title_weight,1))
+        with st.spinner("Grouping the displayed ranked TIAB and MeSH terms…"):
             try:
                 encoder=_consensus_encoder()
             except EmbeddingError:
                 encoder=None
-            draft=draft_strategy(grouped,mesh,question,encoder)
+            draft=draft_strategy(text_rows,mesh_rows,question,encoder)
         if not draft.blocks:
-            st.warning("No sufficiently question-relevant terms identified. Review the harvested vocabulary or rephrase the research question.")
+            st.warning("No usable harvested terms. Review the TIAB and MeSH tables.")
             return
         st.session_state["consensus_comprehensive_draft"]=draft
         bar=st.progress(0.0,text="Checking the search strategy in PubMed…")
@@ -329,17 +321,14 @@ def render_auto(question,papers,title_weight,min_df,mesh,matches):
     st.code(query,language="text")
     st.download_button("Download PubMed search string",query,"consensus_comprehensive_query.txt",key="consensus_recall_download")
     if draft.supplementary:
-        with st.expander("Supplementary evidence searches",expanded=True):
-            st.caption("Supporting evidence questions are searched separately, rather than restricting the main research question.")
+        with st.expander("Additional harvested concept blocks",expanded=False):
+            st.caption("These OR blocks contain further high-ranked harvested terms. Review whether to add them with AND or use them in separate searches.")
             for label,clauses in draft.supplementary:
-                # Share the temporal concept when the main question is about change.
-                from comprehensive_search import TREND_ANCHOR, EXPLANATION_ANCHOR
-                shared=draft.blocks if label==EXPLANATION_ANCHOR else [b for a,b in zip(draft.labels,draft.blocks) if a.startswith(TREND_ANCHOR)]
-                secondary=query_for([clauses]+shared)
-                st.code(secondary,language="text")
-                st.download_button("Download supplementary query",secondary,"consensus_supplementary_query.txt",key="supplement_"+label)
-    with st.expander("Selected terms and relevance"):
-        st.caption("Question relevance is a heuristic score, not a validated probability. All selected terms remain in the search, even without a unique contribution to seed recall.")
+                st.markdown("**"+label+"**")
+                st.code(query_for([clauses]),language="text")
+            st.download_button("Download all additional blocks","\n\n".join(label+"\n"+query_for([clauses]) for label,clauses in draft.supplementary),"consensus_additional_blocks.txt")
+    with st.expander("Term selection and concept grouping"):
+        st.caption("Harvest rank refers to the displayed term table. Main strategy, additional blocks and excluded candidates are documented. No second question-relevance cutoff is applied.")
         st.dataframe(draft.terms,hide_index=True,use_container_width=True)
         download("Download relevance audit",draft.terms,"consensus_relevance_audit.csv")
     if result is None:
