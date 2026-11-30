@@ -42,7 +42,8 @@ ANCHOR_ALIASES=[
     (r"\bdepression\b|\bdepressiv\w*\b","depression; depressive symptoms; depressive disorder"),
 ]
 TREND=re.compile(r"\b(?:jahrzehnt\w*|jahre[n]?|abgenommen|zugenommen|rückgang|anstieg|zeittrend\w*|zeitlich\w*|historisch\w*|generation\w*|decade\w*|secular trend\w*|cohort trend\w*|over time|historical trend\w*|generational change)\b",re.I)
-TREND_ANCHOR="secular trends; Flynn effect; reverse Flynn effect; cohort differences; cohort effects; generational differences; historical change; score changes; time trends; birth cohort; longitudinal trends; score decline; score increase"
+TREND_ANCHOR="secular trends; cohort differences; cohort effects; generational differences; historical change; score changes; time trends; birth cohort; longitudinal trends; score decline; score increase"
+COGNITIVE_TREND_ANCHOR=TREND_ANCHOR+"; Flynn effect; reverse Flynn effect"
 EXPLANATION_ANCHOR="explanations; determinants; causes; causal mechanisms; causal pathways; environmental influences; explanatory factors; contributing factors"
 EXPLANATION=re.compile(r"^\s*(?:welche erklärung\w*|was sind (?:die )?ursachen|warum|what explanations|what causes|why|which explanations|what factors explain|how can .* be explained)\b",re.I)
 EVIDENCE=re.compile(r"^\s*(?:was sagen|was zeigen|welche ergebnisse|what do .* (?:show|say|suggest)|what does .* (?:show|say|suggest)|what evidence)\b",re.I)
@@ -73,7 +74,8 @@ def question_anchors(question):
             topical.append(_alias(part))
     topical=list(dict.fromkeys(t for t in topical if content_words(t)))
     if trend and topical:
-        topical.append(TREND_ANCHOR)
+        cognitive=any(re.search(pattern,question,re.I) for pattern,_ in ANCHOR_ALIASES[:2])
+        topical.append(COGNITIVE_TREND_ANCHOR if cognitive else TREND_ANCHOR)
     return topical or [main], list(dict.fromkeys(optional))
 
 def draft_strategy(text_rows, mesh_rows, question, encoder=None):
@@ -122,10 +124,18 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
             candidates.append(r)
     mode="lexical"
     vectors=[]
+    # Embed each alias separately; long synonym lists obscure individual
+    # concept meaning and can penalize specialized equivalent phrases.
+    focuses=[]
+    focus_indices=[]
+    for a in anchors:
+        parts=list(dict.fromkeys(x.strip() for x in a.split(";") if x.strip()))
+        focus_indices.append(list(range(1+len(focuses),1+len(focuses)+len(parts))))
+        focuses.extend(parts)
     if encoder is not None and candidates:
         try:
-            vectors=[_unit(v) for v in encoder.embed([question]+anchors+[r["label"] for r in candidates],batch_size=32)]
-            if len(vectors)!=1+len(anchors)+len(candidates) or len({len(v) for v in vectors})!=1:
+            vectors=[_unit(v) for v in encoder.embed([question]+focuses+[r["label"] for r in candidates],batch_size=32)]
+            if len(vectors)!=1+len(focuses)+len(candidates) or len({len(v) for v in vectors})!=1:
                 raise ValueError("Invalid embeddings")
             mode="semantic + lexical"
         except Exception:
@@ -135,10 +145,10 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
     extra=[]
     for idx,r in enumerate(candidates):
         w=r["words"]
-        v=vectors[1+len(anchors)+idx] if vectors else ()
+        v=vectors[1+len(focuses)+idx] if vectors else ()
         scores=[]
         for j,a in enumerate(aw):
-            sim=_dot(v,vectors[1+j]) if vectors else 0.
+            sim=max((_dot(v,vectors[k]) for k in focus_indices[j]),default=0.) if vectors else 0.
             overlap=len(w&a)/max(1,len(w|a))
             exact=w==a
             # An entire anchor or a multiword subphrase is evidence; a lone
