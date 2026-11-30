@@ -310,6 +310,10 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
                   for rows in (text_rows,mesh_rows))
     if not hybrid_ok:
         st.warning("Hybrid ranking unavailable. The search generator requires the hybrid-ranked vocabulary; retry after the embedding model is available.")
+        if st.button("Retry hybrid ranking",key="consensus_retry_hybrid"):
+            st.session_state.pop("consensus_overview",None)
+            st.session_state.pop("consensus_rank_signature",None)
+            st.rerun()
     button=st.button("Generate and validate clustered PubMed search",type="primary",key="consensus_auto_generate",disabled=not hybrid_ok)
     st.caption(f"{len(target)} verified PubMed seeds out of {len(papers)} Consensus papers. Maximum {MAX_ROUNDS} iterations, or until vocabulary is exhausted.")
     if button:
