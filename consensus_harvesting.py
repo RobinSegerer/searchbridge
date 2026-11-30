@@ -17,7 +17,7 @@ from semantic_ranking import (load_fastembed_model, rerank_title_terms,
 
 @st.cache_resource(show_spinner=False)
 def _consensus_encoder():
-    return load_fastembed_model()
+    return load_fastembed_model("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 
 @st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
 def _hybrid_rows(rows, focus, mode, weight, score_key, label):
@@ -276,7 +276,7 @@ def render_auto(question,papers,title_weight,min_df,mesh,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Build a comprehensive question-relevant search with TIAB and assigned MeSH. PubMed tests seed coverage and term necessity; it does not shorten the strategy.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    sig=("comprehensive-v1",question,tuple(sorted(target)))
+    sig=("comprehensive-v2",question,tuple(sorted(target)))
     if st.session_state.get("consensus_auto_signature")!=sig:
         st.session_state.pop("consensus_recall_result",None)
         st.session_state.pop("consensus_comprehensive_draft",None)
@@ -328,6 +328,16 @@ def render_auto(question,papers,title_weight,min_df,mesh,matches):
     st.caption("Concepts: "+" · ".join(draft.labels))
     st.code(query,language="text")
     st.download_button("Download PubMed search string",query,"consensus_comprehensive_query.txt",key="consensus_recall_download")
+    if draft.supplementary:
+        with st.expander("Supplementary evidence searches",expanded=True):
+            st.caption("Supporting evidence questions are searched separately, rather than restricting the main research question.")
+            for label,clauses in draft.supplementary:
+                # Share the temporal concept when the main question is about change.
+                from comprehensive_search import TREND_ANCHOR
+                shared=[b for a,b in zip(draft.labels,draft.blocks) if a==TREND_ANCHOR]
+                secondary=query_for([clauses]+shared)
+                st.code(secondary,language="text")
+                st.download_button("Download supplementary query",secondary,"consensus_supplementary_query.txt",key="supplement_"+label)
     with st.expander("Selected terms and relevance"):
         st.caption("Question relevance is a heuristic score, not a validated probability. All selected terms remain in the search, even without a unique contribution to seed recall.")
         st.dataframe(draft.terms,hide_index=True,use_container_width=True)
