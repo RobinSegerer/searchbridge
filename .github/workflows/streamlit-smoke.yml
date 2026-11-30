@@ -14,6 +14,7 @@ on:
       - cluster_search.py
       - comprehensive_search.py
       - cluster_validation.py
+      - concept_similarity.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -151,7 +152,7 @@ jobs:
               return validate_plan(plan,target,fake,mapping)
           result.session_state["consensus_corpus"]=("What is the association between sleep quality and depression?",seeds,1)
           result.session_state["consensus_mesh"]=(mesh,matches,2)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               assert not result.exception, "Consensus overview failed"
               assert {"Seed papers","Title / abstract terms","MeSH terms"} <= {t.label for t in result.tabs}
@@ -165,7 +166,7 @@ jobs:
               assert v.selection=="AND" and all(r["Status"]=="AND-compatible (selected)" for r in v.block_rows)
               assert '"Depression"[mh]' in v.query and '"depression"[tiab]' in v.query
           result.session_state["consensus_mesh"]=(mesh,[dict(m,PMID="",Status="Not found") for m in matches],0)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               result.button(key="consensus_auto_generate").click()
               result.run(timeout=100)
