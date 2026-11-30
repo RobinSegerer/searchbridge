@@ -24,7 +24,7 @@ def content_words(term):
 def suggest_concepts(question):
     """Heuristic question decomposition; never silently impose PICO constraints."""
     q = question.strip().rstrip("?.")
-    q = re.sub(r"^(?:what (?:is|are) (?:the )?|how (?:do|does|can) |does |do |is there (?:an? )?)", "", q, flags=re.I)
+    q = re.sub(r"^(?:what (?:is|are) (?:the )?|how (?:do|does|can) |does |do |can |is there (?:an? )?)", "", q, flags=re.I)
     q = re.sub(r"^(?:association|relationship|link|correlation) between\s+|^(?:effect|effects|impact|influence) of\s+", "", q, flags=re.I)
     # Relation markers and explicit population qualifiers, not arbitrary OR lists.
     parts = re.split(r"\s+(?:associated with|related to|affect(?:s)?|influence(?:s)?|predict(?:s)?|impact(?:s)?|on|among|versus|vs\.?)\s+", q, flags=re.I)
@@ -34,6 +34,11 @@ def suggest_concepts(question):
         head = re.split(r"\s+and\s+", parts[0], maxsplit=1, flags=re.I)
         if len(head)==2:
             parts = head + parts[1:]
+    # A single explicit setting/population qualifier can provide a second
+    # dimension when no relation marker was recognized. Do not arbitrarily
+    # split a single topical phrase into artificial dimensions.
+    if len(parts)==1:
+        parts = re.split(r"\s+(?:in|for|with)\s+(?=(?:adult|child|adolescen|student|patient|teacher|women|men|people|individual|older|young|university|school|healthcare|clinical)\w*\b)", q, maxsplit=1, flags=re.I)
     result = [p.strip(" ,;") for p in parts if content_words(p)]
     return result[:4] or [question]
 
