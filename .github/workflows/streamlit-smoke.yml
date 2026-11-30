@@ -16,6 +16,7 @@ on:
       - cluster_validation.py
       - concept_similarity.py
       - query_redundancy.py
+      - question_facets.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -164,7 +165,7 @@ jobs:
               assert not result.exception, "Consensus cluster generation failed"
               v=result.session_state["consensus_recall_result"]
               assert v.found=={"1","2"} and v.status=="complete"
-              assert v.selection=="AND" and all(r["Status"]=="AND-compatible (selected)" for r in v.block_rows)
+              assert v.selection=="AND" and all(r["Status"]=="Required concept (selected)" for r in v.block_rows if r["Required concept"])
               assert '"Depression"[mh]' in v.query and '"depression"[tiab]' in v.query
           result.session_state["consensus_mesh"]=(mesh,[dict(m,PMID="",Status="Not found") for m in matches],0)
           with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
