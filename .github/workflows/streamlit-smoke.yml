@@ -13,6 +13,7 @@ on:
       - auto_query.py
       - cluster_search.py
       - comprehensive_search.py
+      - cluster_validation.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -129,9 +130,10 @@ jobs:
           print("Progress-enabled source retrieval and fast DOI dedup verified")
 
           # Consensus overview and one-click optimizer, with no live APIs or models.
-          from comprehensive_search import Diagnosis
+          from cluster_validation import Validation
           from unittest.mock import MagicMock
           import consensus_harvesting as ch
+          from test_seed_recall import FakeProbe
           seeds=[{"title":"Sleep quality and depression","abstract":"Sleep quality and depression in adults.","doi":"10.1234/a","publish_year":2024},
                  {"title":"Depression and sleep quality","abstract":"Depression and sleep quality were measured.","doi":"10.1234/b","publish_year":2025}]
           matches=[{"Rank":i,"Title":p["title"],"DOI":p["doi"],"PMID":str(i),"Status":"Matched via DOI"} for i,p in enumerate(seeds,1)]
@@ -139,33 +141,35 @@ jobs:
                 {"Term":"Sleep","Documents":2,"Major topic":2,"% indexed":100,"Consensus ranks":"1, 2"}]
           def mock_rank(rows,*args,**kwargs):
               return rows
-          def mock_diagnose(draft,target,probe):
+          def mock_validate(plan,target,probe,mapping):
+              # Exercise the actual validation with a deterministic local
+              # search backend: all clauses in all blocks find both seeds.
+              from cluster_validation import validate_plan
               from seed_recall import query_for
-              q=query_for(draft.blocks)
-              assert '"Depression"[mh]' in q and '"depression"[tiab]' in q
-              return Diagnosis(query=q,target=frozenset(target),found=frozenset(target),
-                               total=20,verified=bool(target),status="complete",calls=2)
+              hits={c:set(target) for g in plan.groups for c in g.clauses()}
+              fake=FakeProbe(hits,{query_for([g.clauses() for g in plan.groups]):20})
+              return validate_plan(plan,target,fake,mapping)
           result.session_state["consensus_corpus"]=("What is the association between sleep quality and depression?",seeds,1)
           result.session_state["consensus_mesh"]=(mesh,matches,2)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"diagnose",mock_diagnose), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               assert not result.exception, "Consensus overview failed"
               assert {"Seed papers","Title / abstract terms","MeSH terms"} <= {t.label for t in result.tabs}
-              assert not any("Concepts (one per line)" in str(x.label) for x in result.text_area)
               result.button(key="consensus_auto_generate").click()
               result.run(timeout=100)
               for issue in result.exception:
                   print("CONSENSUS UI EXCEPTION:",issue.message)
-              assert not result.exception, "Consensus comprehensive generation failed"
-              assert result.session_state["consensus_recall_result"].total==20
-              assert result.session_state["consensus_recall_result"].status=="complete"
-          # A draft is still available without verified PubMed seed IDs.
+              assert not result.exception, "Consensus cluster generation failed"
+              v=result.session_state["consensus_recall_result"]
+              assert v.found=={"1","2"} and v.status=="complete"
+              assert v.selection=="AND" and all(r["Status"]=="AND-compatible (selected)" for r in v.block_rows)
+              assert '"Depression"[mh]' in v.query and '"depression"[tiab]' in v.query
           result.session_state["consensus_mesh"]=(mesh,[dict(m,PMID="",Status="Not found") for m in matches],0)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"diagnose",mock_diagnose), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"validate_plan",mock_validate), patch.object(ch,"_consensus_encoder",return_value=None), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               result.button(key="consensus_auto_generate").click()
               result.run(timeout=100)
               assert not result.exception
-              assert result.session_state["consensus_comprehensive_draft"].blocks
-          print("Comprehensive Consensus draft and diagnostic results verified")
+              assert result.session_state["consensus_recall_result"].status=="unverified"
+          print("Consensus cluster selection and verified seed coverage UI tested")
           PY
