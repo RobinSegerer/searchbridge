@@ -9,8 +9,9 @@ from concept_similarity import (similarity as affinity, strong_link, conflicts,
                                 mesh_supported, normalized, role)
 
 from query_redundancy import simplify
+from question_facets import parse_facets, assign_facets
 
-CLUSTER_ENGINE_VERSION = "3.2 — verified redundancy cleanup"
+CLUSTER_ENGINE_VERSION = "3.3 — question-aware concept preservation"
 
 @dataclass
 class Vocabulary:
@@ -35,6 +36,7 @@ class Group:
     label: str
     expanded: list = field(default_factory=list)
     eligible: bool = True
+    required: bool = False
 
     def clauses(self):
         return list(dict.fromkeys(c for t in self.items for c in t.clauses()))
@@ -46,6 +48,7 @@ class Plan:
     mode: str
     excluded: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    facets: list = field(default_factory=list)
 
 @dataclass
 class Validation:
@@ -168,7 +171,7 @@ def _best_group(term,groups,threshold=.55):
         return None
     return -i if score>=threshold else None
 
-def build_plan(text_rows,mesh_rows,encoder=None,mesh_metadata=None):
+def build_plan(text_rows,mesh_rows,encoder=None,mesh_metadata=None,question=""):
     text=vocabulary(text_rows,"tiab")
     mesh=vocabulary(mesh_rows,"mh")
     primary=text[:40]
@@ -201,6 +204,43 @@ def build_plan(text_rows,mesh_rows,encoder=None,mesh_metadata=None):
             notes.append("Embeddings unavailable; grouping uses lexical, co-occurrence and concept links.")
     if not metadata and mesh:
         notes.append("MeSH entry-term metadata unavailable; descriptor assignment uses stricter local evidence.")
+    facets=parse_facets(question)
+    if facets:
+        # Explicit relational concepts take precedence over unconstrained
+        # clustering. Allocate observed vocabulary only, preserve all other
+        # harvested terms in supplementary clusters for inspection.
+        terms=primary+primary_mesh
+        assignment=assign_facets(terms,facets,encoder)
+        main=[Group([],label,required=True) for label in facets]
+        remaining=[]
+        for term,index in zip(terms,assignment):
+            if index is None:
+                remaining.append(term)
+            else:
+                main[index].items.append(term)
+        # Recover lexical/semantic matches from lower-ranked observed terms
+        # before validation. Never insert an unobserved term or flatten facets.
+        candidates=reserve[:400]
+        assignment=assign_facets(candidates,facets,encoder)
+        used=set()
+        for term,index in zip(candidates,assignment):
+            if index is None or len(main[index].items)>=40:
+                continue
+            main[index].items.append(term)
+            main[index].expanded.append(term.label)
+            used.add(id(term))
+        reserve=[t for t in reserve if id(t) not in used]
+        # If a required concept has no observed vocabulary, do not silently
+        # construct a one-concept search instead.
+        if any(not g.items for g in main):
+            missing=", ".join(g.label for g in main if not g.items)
+            raise ValueError("No confidently assigned harvested terms for required concept(s): "+missing+". Review the harvest or retrieve more seeds.")
+        supplementary=_hierarchical([t for t in remaining if t.kind=="tiab"])
+        supplementary+=_hierarchical([t for t in remaining if t.kind=="mh"])
+        for g in supplementary:
+            g.eligible=False
+        notes.append("Explicit relationship question: required concepts are preserved with AND; unassigned or ambiguous terms remain supplementary. No global OR fallback.")
+        return Plan(main+supplementary,reserve,mode+" + explicit question facets",notes=notes,facets=facets)
     groups=_hierarchical(primary)
     # Verified MeSH entry terms can bridge two TIAB clusters representing
     # the same concept, provided no incompatible roles are mixed.
@@ -260,6 +300,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
     rank_to_pmid=rank_to_pmid or {}
     coverage={}
     counts={}
+    required=[i for i,g in enumerate(groups) if g.required]
     def eligible_indices():
         return [i for i,g in enumerate(groups) if g.eligible]
     def union():
@@ -278,8 +319,8 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             hit=coverage.get(i)
             complete=bool(target) and hit==target
             selected=i in out.selected
-            status=("Supplementary MeSH (OR fallback)" if selected and not g.eligible else
-                    "Supplementary MeSH (review)" if not g.eligible else
+            status=("Required concept (selected)" if selected and g.required else
+                    "Supplementary vocabulary (review)" if not g.eligible else
                     "AND-compatible (selected)" if selected and out.selection=="AND" else
                     "OR fallback (selected)" if selected and out.selection=="OR" else
                     "AND-compatible" if complete else
@@ -292,7 +333,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                 "Missing PMIDs":", ".join(sorted(target-hit)) if hit is not None else "",
                 "PubMed hits":counts.get(i),"Query":query_for([g.clauses()]),
                 "Added during recovery":", ".join(g.expanded),
-                "AND candidate":g.eligible})
+                "AND candidate":g.eligible,"Required concept":g.required})
     try:
         if not groups:
             raise ValueError("No usable harvested terms.")
@@ -313,7 +354,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
         # other concept already covers all seeds. Otherwise a broad IQ block
         # would suppress recovery of an independent temporal concept.
         near=sorted((i for i,hits in coverage.items()
-                     if groups[i].eligible and hits!=target and len(hits)>=.50*len(target)),
+                     if not required and groups[i].eligible and hits!=target and len(hits)>=.50*len(target)),
                     key=lambda i:(-len(coverage[i]),i))[:4]
         for i in near:
             missing=target-coverage[i]
@@ -332,7 +373,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                 test_block(i)
                 missing=target-coverage[i]
         complete=[i for i in eligible_indices() if coverage[i]==target]
-        if not complete:
+        if not required and not complete:
             # Recover missing seeds across the whole vocabulary, not by
             # artificial OR additions to unrelated concept blocks.
             seen=set(union())
@@ -360,32 +401,39 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                     recovered=frozenset().union(*coverage.values())
                     missing=target-recovered
             complete=[i for i in eligible_indices() if coverage[i]==target]
-        if complete:
+        if required:
+            out.selection="AND"
+            out.selected=required
+            test_final(query_for([groups[i].clauses() for i in required]))
+            if out.found!=target:
+                out.message="Required concepts retained; some seeds do not match all concepts. Inspect the per-paper/block audit before broadening. No cross-concept OR fallback."
+        elif complete:
             check_concept_integrity([groups[i] for i in complete])
             out.selection="AND"
             out.selected=complete
             test_final(query_for([groups[i].clauses() for i in complete]))
             if out.found!=target:
-                # Actual query, not inferred coverage, is authoritative.
                 raise SearchError("Combined AND query did not reproduce the individual block coverage.")
         else:
-            out.selection="OR"
-            out.selected=[i for i in eligible_indices() if coverage.get(i)]
-            covered=frozenset().union(*(coverage[i] for i in out.selected))
-            # Only add supplementary headings to the OR alternative if they
-            # actually recover otherwise missing known items.
-            for i,g in enumerate(groups):
-                if not g.eligible and coverage.get(i,frozenset())-covered:
-                    out.selected.append(i)
-                    covered |= coverage[i]
-            if not out.selected:
-                out.selected=eligible_indices() or list(range(len(groups)))
-            test_final(query_for([list(dict.fromkeys(c for i in out.selected for c in groups[i].clauses()))]))
-            out.message="No eligible concept block covers all seeds. OR fallback shown separately; a full-recall AND strategy is not available."
+            # No independently covering block: retain separate concept
+            # structure as a draft, never OR together unrelated concepts.
+            eligible=eligible_indices()
+            if not eligible:
+                out.selection="unverified draft"
+                out.selected=[]
+                out.message="No eligible TIAB concept blocks. Review supplementary MeSH."
+                out.status="incomplete"
+                return out
+            # Rank by observed coverage, then original harvest priority.
+            best=sorted(eligible,key=lambda i:(-len(coverage[i]),i))[:2]
+            out.selection="AND"
+            out.selected=sorted(best)
+            test_final(query_for([groups[i].clauses() for i in out.selected]))
+            out.message="No independently full-coverage block. Best available concept blocks shown as an incomplete draft; unrelated terms were not OR-linked."
         out.status="complete" if out.found==target else "incomplete"
         if out.status=="incomplete":
             out.message+=" Some verified seeds remain missing after bounded expansion."
-        if out.found:
+        if out.verified and out.total is not None:
             # Clean only structurally subsumed TIAB phrases, not seed-only
             # redundancies; keep all original cluster membership for audit.
             if out.selection=="AND":
@@ -395,7 +443,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                 blocks=[list(dict.fromkeys(c for i in out.selected for c in groups[i].clauses()))]
                 labels=["OR fallback"]
             out.original_final_query=out.query
-            if out.status=="complete" and out.selection=="AND":
+            if out.selection=="AND":
                 cleanup=simplify(blocks,target,probe,out.found,out.total)
                 out.redundancy_rows=cleanup.rows
                 out.redundancy_status=cleanup.status
