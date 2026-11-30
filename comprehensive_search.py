@@ -1,5 +1,6 @@
 """Relevance-first search drafting; PubMed is used for diagnosis, not pruning."""
 from dataclasses import dataclass, field
+import re
 from auto_query import content_words, suggest_concepts, CHECKTAGS
 from semantic_ranking import _unit, _dot
 from seed_recall import query_for, SearchError, BudgetReached
@@ -12,6 +13,7 @@ class Draft:
     terms: list
     mode: str
     notes: list = field(default_factory=list)
+    supplementary: list = field(default_factory=list)
 
 @dataclass
 class Diagnosis:
@@ -27,6 +29,54 @@ class Diagnosis:
     calls: int = 0
     warnings: list = field(default_factory=list)
 
+# A small bilingual retrieval lexicon for high-value academic concepts.
+# These expressions guide ranking only; exported clauses must be observed.
+ANCHOR_ALIASES=[
+    (r"\ballgemeinwissen\b|\bgeneral knowledge\b|\bcrystallized intelligence\b|\bkristallin\w* intelligenz\b",
+     "general knowledge; factual knowledge; crystallized intelligence; cultural knowledge; knowledge acquisition; Allgemeinwissen"),
+    (r"\biq\b|\bintelligenztest\w*\b|\bintelligence test\w*\b|\biq.test\w*\b",
+     "IQ; intelligence tests; intelligence quotient; intelligence test scores; cognitive ability; psychometric testing"),
+    (r"\bwortschatz\b|\bvocabulary\b","vocabulary; verbal knowledge; vocabulary knowledge; Wortschatz"),
+    (r"\blesekompetenz\b|\breading comprehension\b","reading comprehension; reading literacy; Lesekompetenz"),
+    (r"\bgedächtnis\b|\bmemory\b","memory; memory performance; Gedächtnis"),
+    (r"\bdepression\b|\bdepressiv\w*\b","depression; depressive symptoms; depressive disorder"),
+]
+TREND=re.compile(r"\b(?:jahrzehnt\w*|jahre[n]?|abgenommen|zugenommen|rückgang|anstieg|zeittrend\w*|zeitlich\w*|historisch\w*|generation\w*|decade\w*|secular trend\w*|declin\w*|increas\w*|cohort trend\w*|over time|historical trend\w*|generational change)\b",re.I)
+TREND_ANCHOR="secular trends; Flynn effect; reverse Flynn effect; cohort differences; generational differences; historical change; score changes; time trends; birth cohort; longitudinal trends; decline; increase"
+EXPLANATION=re.compile(r"^\s*(?:welche erklärung\w*|was sind (?:die )?ursachen|warum|what explanations|what causes|why|which explanations|what factors explain|how can .* be explained)\b",re.I)
+EVIDENCE=re.compile(r"^\s*(?:was sagen|was zeigen|welche ergebnisse|what do .* (?:show|say|suggest)|what does .* (?:show|say|suggest)|what evidence)\b",re.I)
+
+def _alias(text):
+    matches=[label for pattern,label in ANCHOR_ALIASES if re.search(pattern,text,re.I)]
+    return "; ".join(matches) if matches else text
+
+def question_anchors(question):
+    """Keep substantive first question distinct from supporting evidence and
+    explanatory follow-ups. Generic explanations are not required AND filters."""
+    sentences=[s.strip() for s in re.split(r"[?!;\n]+",question) if s.strip()]
+    main=sentences[0] if sentences else question
+    topical=[]; optional=[]
+    trend=bool(TREND.search(main))
+    for s in sentences or [main]:
+        if EXPLANATION.search(s):
+            continue
+        if s!=main and EVIDENCE.search(s):
+            optional.append(_alias(s))
+            continue
+        if TREND.search(s):
+            trend=True
+        # Explicit aliases identify the substantive construct, not a question
+        # about the construct's direction of change.
+        expanded=_alias(s)
+        if expanded!=s:
+            topical.append(expanded)
+        else:
+            topical.extend(suggest_concepts(s))
+    topical=list(dict.fromkeys(t for t in topical if content_words(t)))
+    if trend and topical:
+        topical.append(TREND_ANCHOR)
+    return topical or [main], list(dict.fromkeys(optional))
+
 def draft_strategy(text_rows, mesh_rows, question, encoder=None):
     """Use question concepts as soft topical anchors, not required PICO slots.
 
@@ -35,12 +85,15 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
     usability, never a target for minimal query length.
     """
     qwords=content_words(question)
-    anchors=list(dict.fromkeys(c for c in suggest_concepts(question) if content_words(c)))
+    anchors,optional_anchors=question_anchors(question)
+    core_count=len(anchors)
+    anchors+=optional_anchors
     aw=[content_words(c) for c in anchors]
     # Treat a question with no reliable split as one soft anchor.
     if not anchors:
         anchors=[question]
         aw=[qwords]
+    qwords |= set().union(*aw)
     candidates=[]
     for rows,kind in ((text_rows,"tiab"),(mesh_rows,"mh")):
         usable=[]
@@ -91,11 +144,13 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
             exact=w==a
             # An entire anchor or a multiword subphrase is evidence; a lone
             # shared word in a phrase is not enough unless embeddings agree.
-            lexical=exact or (bool(a) and a<=w) or (len(w)>=2 and w<=a) or (r["kind"]=="mh" and bool(w) and w<=a)
-            eligible=lexical or sim>=.59 or (overlap>=.34 and sim>=.44)
+            alias_words=[content_words(part) for part in anchors[j].split(";")]
+            alias_match=any(x and (x==w or (len(x)>=2 and x<=w)) for x in alias_words)
+            lexical=alias_match or exact or (bool(a) and a<=w) or (len(w)>=2 and w<=a) or (r["kind"]=="mh" and bool(w) and w<=a)
+            eligible=lexical or sim>=.48 or (overlap>=.25 and sim>=.36)
             if len(anchors)==1 and not vectors and w<=qwords:
                 eligible=True
-            relevance=max(.88 if exact else .72 if lexical else 0.,sim,.6*overlap)
+            relevance=max(.94 if alias_match or exact else .72 if lexical else 0.,sim,.6*overlap)
             scores.append((eligible,relevance,j,sim))
         choices=[x for x in scores if x[0]]
         if not choices:
@@ -105,7 +160,7 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
         groups[j].append(r)
     # For an unsplit question, derive distinct concepts from selected terms.
     # Merge only similar terms, and do not force a number of concept blocks.
-    if len(anchors)==1 and groups[0]:
+    if len(anchors)==1 and groups[0] and ";" not in anchors[0]:
         pools=[]
         for r in sorted(groups[0],key=lambda r:(-r["rank"],-r["docs"],r["label"])):
             best=None
@@ -139,7 +194,9 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
     labels=[]
     audit=[]
     notes=[]
-    for anchor,pool in zip(anchors,groups):
+    supplementary=[]
+    for group_index,(anchor,pool) in enumerate(zip(anchors,groups)):
+        optional=bool(optional_anchors) and group_index>=core_count
         if not pool:
             notes.append("No qualifying harvested terms for: "+anchor)
             continue
@@ -157,20 +214,25 @@ def draft_strategy(text_rows, mesh_rows, question, encoder=None):
                 if clause not in clauses:
                     clauses.append(clause)
                     audit.append({"Concept":anchor,"Term":r["label"],"Clause":clause,"Type":r["kind"].upper(),
-                                  "Relevance":round(r["relevance"],3),"Documents":r["docs"],"Included":True})
+                                  "Relevance":round(r["relevance"],3),"Documents":r["docs"],"Included":not optional,"Role":"Supplementary" if optional else "Main strategy"})
         if clauses:
-            blocks.append(clauses)
-            labels.append(anchor)
+            if optional:
+                supplementary.append((anchor,clauses))
+            else:
+                blocks.append(clauses)
+                labels.append(anchor)
     if extra:
         notes.append(f"{len(extra)} additional relevant candidates are listed in the relevance audit but not automatically AND-linked or included beyond the per-block limits.")
     for r in extra:
         audit.append({"Concept":"Additional candidate","Term":r["label"],"Clause":" OR ".join(f'"{f}"[{r["kind"]}]' for f in r["forms"]),
-                      "Type":r["kind"].upper(),"Relevance":round(r["relevance"],3),"Documents":r["docs"],"Included":False})
+                      "Type":r["kind"].upper(),"Relevance":round(r["relevance"],3),"Documents":r["docs"],"Included":False,"Role":"Additional candidate"})
     if not any("[mh]" in c for b in blocks for c in b):
         notes.append("No relevant assigned MeSH descriptor could be integrated. Review the MeSH table; unrelated headings are not forced into the strategy.")
     if not vectors:
         notes.append("Semantic matching unavailable; lexical relevance only. Synonyms may be missed.")
-    return Draft(blocks,labels,audit,mode,notes)
+    if optional_anchors:
+        notes.append("Evidence follow-up questions are treated as supplementary searches rather than mandatory AND filters. Generic requests for explanations are not forced into the main query.")
+    return Draft(blocks,labels,audit,mode,notes,supplementary)
 
 def diagnose(draft,pmids,probe):
     """Leave-one-clause-out tests relative to the fixed full query.
