@@ -4,7 +4,9 @@ from auto_query import content_words, CHECKTAGS
 from cluster_search import GENERIC_MESH
 from comprehensive_search import GENERIC_TEXT, Draft, diagnose
 from seed_recall import query_for, SearchError, BudgetReached
-from semantic_ranking import _unit, _dot
+from semantic_ranking import _unit
+from concept_similarity import (similarity as affinity, strong_link, conflicts,
+                                mesh_supported, normalized, role)
 
 @dataclass
 class Vocabulary:
@@ -16,6 +18,9 @@ class Vocabulary:
     ranks: frozenset
     words: frozenset
     vector: tuple = ()
+    entry_words: tuple = ()
+    trees: tuple = ()
+    scope_vector: tuple = ()
 
     def clauses(self):
         return [f'"{f}"[{self.kind}]' for f in self.forms]
@@ -25,6 +30,7 @@ class Group:
     items: list
     label: str
     expanded: list = field(default_factory=list)
+    eligible: bool = True
 
     def clauses(self):
         return list(dict.fromkeys(c for t in self.items for c in t.clauses()))
@@ -35,6 +41,7 @@ class Plan:
     reserve: list
     mode: str
     excluded: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
 
 @dataclass
 class Validation:
@@ -78,23 +85,38 @@ def vocabulary(rows,kind):
         out.append(Vocabulary(label,kind,i,forms,int(r["Documents"]),ranks,words))
     return out
 
-def affinity(a,b):
-    if a.words==b.words:
-        return 1.
-    sim=_dot(a.vector,b.vector) if a.vector and b.vector else 0.
-    shared=(a.words&b.words)-GENERIC_TEXT
-    overlap=len(a.words&b.words)/max(1,len(a.words|b.words))
-    if shared and (a.words<=b.words or b.words<=a.words):
-        return max(.78,sim)
-    return max(0.,sim,.72*overlap if shared else 0.)
+def _conflict(a,b):
+    return any(conflicts(x,y) for x in a for y in b)
 
 def _mean(a,b):
+    if _conflict(a,b):
+        return 0.
     return sum(affinity(x,y) for x in a for y in b)/(len(a)*len(b))
 
+def _concept_merge(clusters):
+    """Must-link post-pass: merge across a strong bridge, but never across
+    incompatible construct/temporal roles. Deterministic and auditable."""
+    clusters=[list(c) for c in clusters]
+    changed=True
+    while changed:
+        changed=False
+        for i in range(len(clusters)):
+            for j in range(i+1,len(clusters)):
+                a,b=clusters[i],clusters[j]
+                if _conflict(a,b):
+                    continue
+                if any(strong_link(x,y) for x in a for y in b):
+                    a.extend(b)
+                    del clusters[j]
+                    changed=True
+                    break
+            if changed:
+                break
+    return clusters
+
 def _hierarchical(terms,threshold=.60):
-    """Deterministic agglomerative average-linkage clustering, not k-means.
-    Cut at a similarity threshold; singleton clusters are legitimate."""
-    clusters=[[t] for t in terms]
+    """Constrained average linkage, followed by a concept-merge pass."""
+    clusters=_concept_merge([[t] for t in terms])
     while len(clusters)>1:
         score,i,j=max((_mean(clusters[i],clusters[j]),-i,-j)
                        for i in range(len(clusters)) for j in range(i+1,len(clusters)))
@@ -103,38 +125,79 @@ def _hierarchical(terms,threshold=.60):
         i,j=-i,-j
         clusters[i].extend(clusters[j])
         del clusters[j]
+    clusters=_concept_merge(clusters)
     return [Group(sorted(c,key=lambda t:t.rank),min(c,key=lambda t:t.rank).label) for c in clusters]
 
-def _best_group(term,groups,threshold=.50):
+def _best_group(term,groups,threshold=.55):
     candidates=[]
     for i,g in enumerate(groups):
+        if not g.eligible or not g.items:
+            continue
         anchors=[t for t in g.items if t.kind=="tiab"] or g.items
+        if any(conflicts(term,t) for t in anchors):
+            continue
+        if term.kind=="mh" and not any(mesh_supported(term,t) for t in anchors):
+            continue
         scores=[affinity(term,t) for t in anchors]
-        # Strong match to an individual synonym can compensate for broad groups.
         score=.65*max(scores)+.35*sum(scores)/len(scores)
+        if any(strong_link(term,t) for t in anchors):
+            score=max(.95,score)
         candidates.append((score,-i))
-    score,i=max(candidates,default=(0.,0))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    score,i=candidates[0]
+    # Ambiguous descriptor placement is safer as an optional separate block.
+    if term.kind=="mh" and len(candidates)>1 and score<.95 and score-candidates[1][0]<.08:
+        return None
     return -i if score>=threshold else None
 
-def build_plan(text_rows,mesh_rows,encoder=None):
+def build_plan(text_rows,mesh_rows,encoder=None,mesh_metadata=None):
     text=vocabulary(text_rows,"tiab")
     mesh=vocabulary(mesh_rows,"mh")
     primary=text[:40]
     primary_mesh=mesh[:60]
     reserve=text[40:]+mesh[60:]
     all_terms=primary+primary_mesh+reserve[:400]
-    mode="average linkage (lexical)"
+    metadata=mesh_metadata or {}
+    notes=[]
+    # Entry terms are descriptor-side evidence only; they never become
+    # unobserved search clauses. Avoid treating scope prose as synonymy.
+    for t in mesh:
+        m=metadata.get(t.label,{})
+        t.entry_words=tuple(dict.fromkeys(w for e in m.get("entries",[]) if (w:=normalized(e))))
+        t.trees=tuple(m.get("trees",[]))
+    mode="constrained average linkage (lexical + seed co-occurrence + concept links)"
     if encoder is not None and all_terms:
         try:
-            vectors=[_unit(v) for v in encoder.embed([t.label for t in all_terms],batch_size=32)]
-            if len(vectors)!=len(all_terms) or len({len(v) for v in vectors})!=1:
+            scopes=[(t,metadata[t.label]["scope"]) for t in primary_mesh
+                    if metadata.get(t.label,{}).get("scope")]
+            labels=[t.label for t in all_terms]+[scope for _,scope in scopes]
+            vectors=[_unit(v) for v in encoder.embed(labels,batch_size=32)]
+            if len(vectors)!=len(labels) or len({len(v) for v in vectors})!=1:
                 raise ValueError("Invalid embeddings")
             for t,v in zip(all_terms,vectors):
                 t.vector=v
-            mode="average linkage (semantic + lexical)"
+            for (t,_),v in zip(scopes,vectors[len(all_terms):]):
+                t.scope_vector=v
+            mode="constrained hybrid average linkage + concept merge"
         except Exception:
-            pass
+            notes.append("Embeddings unavailable; grouping uses lexical, co-occurrence and concept links.")
+    if not metadata and mesh:
+        notes.append("MeSH entry-term metadata unavailable; descriptor assignment uses stricter local evidence.")
     groups=_hierarchical(primary)
+    # Verified MeSH entry terms can bridge two TIAB clusters representing
+    # the same concept, provided no incompatible roles are mixed.
+    for t in primary_mesh:
+        linked=[i for i,g in enumerate(groups) if not any(conflicts(t,x) for x in g.items)
+                and any(strong_link(t,x) for x in g.items)]
+        if len(linked)>1:
+            merged=[x for i in linked for x in groups[i].items]
+            if not any(conflicts(x,y) for i,x in enumerate(merged) for y in merged[i+1:]):
+                first=linked[0]
+                groups[first].items=sorted(merged,key=lambda x:x.rank)
+                for i in reversed(linked[1:]):
+                    del groups[i]
     unmatched=[]
     for t in primary_mesh:
         i=_best_group(t,groups)
@@ -142,10 +205,13 @@ def build_plan(text_rows,mesh_rows,encoder=None):
             unmatched.append(t)
         else:
             groups[i].items.append(t)
-    # Preserve MeSH without sufficiently similar TIAB partners, separately.
-    groups+=_hierarchical(unmatched)
-    groups.sort(key=lambda g:(min((t.rank for t in g.items if t.kind=="tiab"),default=10000),g.label))
-    return Plan(groups,reserve,mode)
+    # Unassigned headings are preserved for review, never selected as AND
+    # filters solely because they cover the seeds.
+    for g in _hierarchical(unmatched):
+        g.eligible=False
+        groups.append(g)
+    groups.sort(key=lambda g:(not g.eligible,min((t.rank for t in g.items if t.kind=="tiab"),default=10000),g.label))
+    return Plan(groups,reserve,mode,notes=notes)
 
 def validate_plan(plan,pmids,probe,rank_to_pmid=None):
     """All seed-covering blocks are AND-compatible by set intersection.
@@ -159,6 +225,8 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
     rank_to_pmid=rank_to_pmid or {}
     coverage={}
     counts={}
+    def eligible_indices():
+        return [i for i,g in enumerate(groups) if g.eligible]
     def union():
         return list(dict.fromkeys(c for g in groups for c in g.clauses()))
     def test_block(i):
@@ -175,7 +243,9 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             hit=coverage.get(i)
             complete=bool(target) and hit==target
             selected=i in out.selected
-            status=("AND-compatible (selected)" if selected and out.selection=="AND" else
+            status=("Supplementary MeSH (OR fallback)" if selected and not g.eligible else
+                    "Supplementary MeSH (review)" if not g.eligible else
+                    "AND-compatible (selected)" if selected and out.selection=="AND" else
                     "OR fallback (selected)" if selected and out.selection=="OR" else
                     "AND-compatible" if complete else
                     "Would exclude seeds" if hit is not None and target else "Not verified")
@@ -186,11 +256,12 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                 "Verified seeds":len(target),
                 "Missing PMIDs":", ".join(sorted(target-hit)) if hit is not None else "",
                 "PubMed hits":counts.get(i),"Query":query_for([g.clauses()]),
-                "Added during recovery":", ".join(g.expanded)})
+                "Added during recovery":", ".join(g.expanded),
+                "AND candidate":g.eligible})
     try:
         if not groups:
             raise ValueError("No usable harvested terms.")
-        out.initial_query=query_for([g.clauses() for g in groups])
+        out.initial_query=query_for([groups[i].clauses() for i in (eligible_indices() or list(range(len(groups))))])
         if target:
             out.initial_found=probe.matching(out.initial_query,target)
             out.initial_verified=True
@@ -202,12 +273,12 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
             out.status="unverified"
             out.message="No verified PubMed seed IDs. No block can be certified as sufficient."
             return out
-        complete=[i for i in range(len(groups)) if coverage[i]==target]
+        complete=[i for i in eligible_indices() if coverage[i]==target]
         # Before accepting a broad OR fallback, try genuinely related reserve
         # terms in a few near-complete concept blocks. This may recover a
         # usable AND block without mixing unrelated clusters.
         if not complete:
-            near=sorted((i for i,hits in coverage.items() if len(hits)>=.50*len(target)),
+            near=sorted((i for i,hits in coverage.items() if groups[i].eligible and len(hits)>=.50*len(target)),
                         key=lambda i:(-len(coverage[i]),i))[:4]
             for i in near:
                 missing=target-coverage[i]
@@ -225,7 +296,7 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                     groups[i].expanded.append(t.label)
                     test_block(i)
                     missing=target-coverage[i]
-            complete=[i for i in range(len(groups)) if coverage[i]==target]
+            complete=[i for i in eligible_indices() if coverage[i]==target]
         if not complete:
             # Recover missing seeds across the whole vocabulary, not by
             # artificial OR additions to unrelated concept blocks.
@@ -246,14 +317,14 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                     i=_best_group(t,groups)
                     if i is None:
                         i=len(groups)
-                        groups.append(Group([],t.label))
+                        groups.append(Group([],t.label,eligible=t.kind=="tiab"))
                     groups[i].items.append(t)
                     groups[i].expanded.append(t.label)
                     seen.update(cs)
                     test_block(i)
                     recovered=frozenset().union(*coverage.values())
                     missing=target-recovered
-            complete=[i for i in range(len(groups)) if coverage[i]==target]
+            complete=[i for i in eligible_indices() if coverage[i]==target]
         if complete:
             out.selection="AND"
             out.selected=complete
@@ -263,11 +334,18 @@ def validate_plan(plan,pmids,probe,rank_to_pmid=None):
                 raise SearchError("Combined AND query did not reproduce the individual block coverage.")
         else:
             out.selection="OR"
-            out.selected=[i for i,g in enumerate(groups) if coverage.get(i)]
+            out.selected=[i for i in eligible_indices() if coverage.get(i)]
+            covered=frozenset().union(*(coverage[i] for i in out.selected))
+            # Only add supplementary headings to the OR alternative if they
+            # actually recover otherwise missing known items.
+            for i,g in enumerate(groups):
+                if not g.eligible and coverage.get(i,frozenset())-covered:
+                    out.selected.append(i)
+                    covered |= coverage[i]
             if not out.selected:
-                out.selected=list(range(len(groups)))
+                out.selected=eligible_indices() or list(range(len(groups)))
             test_final(query_for([list(dict.fromkeys(c for i in out.selected for c in groups[i].clauses()))]))
-            out.message="No individual concept block covers all seeds. OR fallback shown separately; a full-recall AND strategy is not available."
+            out.message="No eligible concept block covers all seeds. OR fallback shown separately; a full-recall AND strategy is not available."
         out.status="complete" if out.found==target else "incomplete"
         if out.status=="incomplete":
             out.message+=" Some verified seeds remain missing after bounded expansion."
