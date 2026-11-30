@@ -4,6 +4,7 @@ Bounded heuristic search, not an exhaustive optimum. Never merge facets.
 from dataclasses import dataclass, field
 from itertools import combinations
 from seed_recall import query_for, BudgetReached, SearchError
+from query_redundancy import plausible_subsumption
 
 HIT_CAP=7500
 
@@ -21,10 +22,12 @@ class Candidate:
     def score(self):
         # Recall first; prefer broad OR alternatives, especially in the
         # shortest block. Count is a constraint, not a minimization target.
-        sizes=[len(b) for b in self.blocks]
+        # Rank likely distinct alternatives rather than reward multiple
+        # nested phrases. Actual removals still require PubMed verification.
+        sizes=[sum(not any(plausible_subsumption(other,c) for other in b if other!=c) for c in b) for b in self.blocks]
         return (len(self.found), bool(self.total), sum(sizes),
                 min(sizes,default=0), sum(c.endswith("[mh]") for b in self.blocks for c in b),
-                -len(sizes))
+                -len(sizes),sum(map(len,self.blocks)))
 
 @dataclass
 class Selection:
@@ -86,7 +89,7 @@ def select_capped(groups,initial_indices,target,probe,coverage,initial=None,
                                 "PubMed hits":initial.total,"Seeds found":len(initial.found),
                                 "Within cap":0<initial.total<=cap,"Query":initial.query})
         # Already satisfactory full vocabulary: no unnecessary restrictions.
-        if out.best and out.best.found==target and len(initial_indices)==len(out.best.blocks):
+        if out.best and out.best.found==target and out.best.blocks==full(out.best.indices):
             return out
         if required:
             combos=[required]
@@ -96,7 +99,8 @@ def select_capped(groups,initial_indices,target,probe,coverage,initial=None,
             # coverage under the cap without shortening OR lists.
             ranked=sorted(eligible,key=lambda i:(-len(coverage.get(i,())),i))[:8]
             combos=[tuple(sorted(initial_indices))]
-            combos += [tuple(sorted(x)) for n in (1,2,3) for x in combinations(ranked,n)]
+            min_blocks=min(2,len(initial_indices))
+            combos += [tuple(sorted(x)) for n in range(max(1,min_blocks),4) for x in combinations(ranked,n)]
             combos=list(dict.fromkeys(x for x in combos if x))
             combos.sort(key=lambda x:(-len(set.intersection(set(target),*(set(coverage.get(i,())) for i in x))),-sum(len(groups[i].clauses()) for i in x),len(x)))
             combos=combos[:24]
@@ -106,13 +110,21 @@ def select_capped(groups,initial_indices,target,probe,coverage,initial=None,
         # structure, try ranked subsets with a MeSH representative when
         # available, then expand under the remaining count budget.
         over.sort(key=lambda c:(-len(c.found),c.total,-sum(map(len,c.blocks))))
-        for candidate in over[:4]:
+        for candidate in over[:3]:
             ix=candidate.indices
             all_blocks=full(ix)
             def core(block,n):
                 tiab=[c for c in block if c.endswith("[tiab]")]
                 mesh=[c for c in block if c.endswith("[mh]")]
                 return tuple(dict.fromkeys(tiab[:n]+mesh[:max(1,n//3)])) or block[:1]
+            # Try removing one likely broad alternative first, retaining
+            # long full blocks if a single term accounts for the excess.
+            drops=[(j,c) for j,b in enumerate(all_blocks) if len(b)>1 for c in b]
+            drops.sort(key=lambda p:(len(p[1].split()),not p[1].endswith("[tiab]"),len(p[1]),p[0]))
+            for j,c in drops[:12]:
+                blocks=[list(b) for b in all_blocks]
+                blocks[j].remove(c)
+                evaluate(ix,blocks,"Remove one potentially broad clause")
             for n in (12,8,4,2,1):
                 blocks=tuple(core(b,n) for b in all_blocks)
                 evaluate(ix,blocks,"Ranked coherent core")
