@@ -11,7 +11,7 @@ import streamlit as st
 from server_secrets import secret
 from auto_query import group_text
 from seed_recall import PubMedProbe
-from cluster_validation import build_plan, validate_plan, CLUSTER_ENGINE_VERSION
+from iterative_cluster_search import run_iterations, ENGINE_VERSION as CLUSTER_ENGINE_VERSION, HIT_CAP, MAX_ROUNDS
 from concept_similarity import load_mesh_metadata
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
@@ -231,8 +231,9 @@ def render():
             bar.empty()
     mesh,matches,indexed=st.session_state["consensus_mesh"]
     with st.expander("Term ranking",expanded=True):
-        mode=st.selectbox("Ranking method",["Hybrid","Semantic","Statistical"],key="consensus_rank_method")
-        weight=st.slider("Semantic weight (hybrid ranking)",0.0,1.0,0.6,0.05,key="consensus_rank_weight",disabled=mode!="Hybrid")
+        mode="Hybrid"
+        st.markdown("**Hybrid ranking**")
+        weight=st.slider("Semantic weight (hybrid ranking)",0.0,1.0,0.6,0.05,key="consensus_rank_weight")
         st.caption("Hybrid = weighted reciprocal rank fusion of semantic similarity and TF-IDF (TIAB) or document frequency (MeSH). All available terms, including rare ones, are retained.")
     rank_sig=(CLUSTER_ENGINE_VERSION,q,mode,weight,tuple((str(m.get("PMID","")),m.get("Rank")) for m in matches))
     if st.session_state.get("consensus_rank_signature")!=rank_sig or "consensus_overview" not in st.session_state:
@@ -299,139 +300,93 @@ def render():
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Search engine: "+CLUSTER_ENGINE_VERSION)
-    st.caption("Cluster ranked TIAB and MeSH terms, preserve separate concepts, and search for the broadest nonredundant strategy within 7,500 PubMed hits. Seed recall is maximized within this hard limit.")
+    st.caption("Start with the top 30 TIAB and 10 MeSH terms. Remove verified redundancies, cluster jointly, OR within clusters, AND between all clusters. If the complete query misses seeds or exceeds 7,500 hits, repeat with 10 more TIAB and 5 more MeSH terms.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
-    sig=(CLUSTER_ENGINE_VERSION,question,tuple(sorted(target)))
+    sig=(CLUSTER_ENGINE_VERSION,question,tuple(sorted(target)),st.session_state.get("consensus_rank_signature"))
     if st.session_state.get("consensus_auto_signature")!=sig:
         st.session_state.pop("consensus_recall_result",None)
-        st.session_state.pop("consensus_cluster_plan",None)
         st.session_state["consensus_auto_signature"]=sig
-    button=st.button("Generate and validate clustered PubMed search",type="primary",key="consensus_auto_generate")
-    st.caption(f"{len(target)} verified PubMed seeds out of {len(papers)} Consensus papers. Unmatched papers are not in the recall denominator.")
+    hybrid_ok=all(not rows or any(isinstance(r.get("Hybrid RRF"),(int,float)) for r in rows)
+                  for rows in (text_rows,mesh_rows))
+    if not hybrid_ok:
+        st.warning("Hybrid ranking unavailable. The search generator requires the hybrid-ranked vocabulary; retry after the embedding model is available.")
+    button=st.button("Generate and validate clustered PubMed search",type="primary",key="consensus_auto_generate",disabled=not hybrid_ok)
+    st.caption(f"{len(target)} verified PubMed seeds out of {len(papers)} Consensus papers. Maximum {MAX_ROUNDS} iterations, or until vocabulary is exhausted.")
     if button:
         st.session_state.pop("consensus_recall_result",None)
-        st.session_state.pop("consensus_cluster_plan",None)
-        with st.spinner("Clustering TIAB vocabulary and assigning MeSH…"):
+        with st.spinner("Preparing semantic clustering…"):
             try:
                 encoder=_consensus_encoder()
-            except EmbeddingError:
-                encoder=None
-            metadata,metadata_errors=_mesh_concept_metadata(tuple(r["Term"] for r in mesh_rows[:60])) if mesh_rows else ({},[])
-            try:
-                plan=build_plan(text_rows,mesh_rows,encoder,mesh_metadata=metadata,question=question)
-            except ValueError as exc:
-                st.error(str(exc))
+            except EmbeddingError as exc:
+                st.error("Semantic clustering unavailable: "+str(exc))
                 return
-            if metadata_errors:
-                plan.notes.append("NLM MeSH metadata lookup incomplete: "+", ".join(metadata_errors)+". Unconfirmed descriptors are assigned conservatively.")
-        if not plan.groups:
-            st.warning("No usable harvested terms.")
-            return
-        st.session_state["consensus_cluster_plan"]=plan
-        bar=st.progress(0.0,text="Testing every concept block in PubMed…")
+            metadata,errors=_mesh_concept_metadata(tuple(r["Term"] for r in mesh_rows[:45])) if mesh_rows else ({},[])
+            if errors or (mesh_rows and not metadata):
+                st.info("MeSH metadata incomplete. Actual assigned descriptors are still included; clustering uses available term evidence.")
+        bar=st.progress(0.0,text="Preparing ranked vocabulary…")
+        status=st.empty()
         probe=PubMedProbe(email=secret("NCBI_EMAIL"),api_key=secret("NCBI_API_KEY"),budget=480,
-                          progress=lambda n,max_n:bar.progress(n/max_n,text=f"PubMed validation: {n}/{max_n}"))
+                          progress=lambda n,max_n:bar.progress(n/max_n,text=f"PubMed requests: {n}/{max_n}"))
         try:
-            mapping={int(m["Rank"]):str(m["PMID"]) for m in matches if str(m.get("PMID","")) in target}
-            result=validate_plan(plan,target,probe,mapping)
+            result=run_iterations(text_rows,mesh_rows,target,probe,encoder,metadata,question,
+                progress=lambda i,nt,nm:status.info(f"Iteration {i}: top {nt} TIAB + {nm} MeSH terms"))
             st.session_state["consensus_recall_result"]=result
         finally:
             probe.close()
             bar.empty()
-    plan=st.session_state.get("consensus_cluster_plan")
+            status.empty()
     result=st.session_state.get("consensus_recall_result")
-    if plan is None or result is None:
+    if result is None:
         return
-    st.caption("Clustering: "+plan.mode+". Similarity is not proof of synonymy; review the blocks before use.")
-    for note in plan.notes:
-        st.info(note)
-    a,b,c=st.columns(3)
-    a.metric("Candidate clusters AND · seeds",f"{len(result.initial_found)}/{len(target)}" if target and result.initial_verified else "Not verified")
-    b.metric("Final seed recall",f"{len(result.found)}/{len(target)} ({100*len(result.found)/len(target):.1f}%)" if result.verified and target else "Not verified")
-    c.metric("Final PubMed hits",f"{result.total:,} / 7,500" if result.total is not None else "Not verified")
-    if result.cap_status=="verified":
-        st.caption("Hit cap verified using unrestricted PubMed ESearch counts.")
+    if result.status=="complete":
+        st.success(result.message)
     else:
-        st.warning("No compliant search strategy verified within 7,500 hits. No final query exported.")
-    if result.cap_message:
-        st.info(result.cap_message)
-    if result.verified and result.found==target:
-        if result.selection=="AND":
-            st.success(f"All {len(target)} verified seeds retrieved. {len(result.selected)} block(s) can be used together without losing any of these seeds.")
-        elif result.selection=="OR":
-            st.warning(f"All {len(target)} verified seeds retrieved by an OR fallback, not by an AND combination of independently covering concepts.")
-        else:
-            st.warning("The initial query retrieved all verified seeds, but block selection was interrupted.")
-    elif result.verified:
-        st.warning(f"{len(target-result.found)} verified seed papers are still missing. The strategy is incomplete; the required concept structure has not been discarded.")
+        st.warning(result.message or "No complete strategy verified.")
+    rows=[{"Iteration":a.iteration,"TIAB candidates":a.tiab,"MeSH candidates":a.mesh,
+           "Clusters":len(a.groups),"Retained clauses":sum(len(g.clauses()) for g in a.groups),
+           "Redundancies removed":len(a.removed),"Filtered rows":len(a.filtered),
+           "Seeds found":len(a.found) if target else None,"Verified seeds":len(target),
+           "PubMed hits":a.total,"Within cap":0<a.total<=HIT_CAP,
+           "Query warning":a.warning,"Clustering":a.mode,
+           "Selected":a is result.best,"Query":a.query} for a in result.attempts]
+    if rows:
+        st.markdown("#### Iteration history")
+        st.dataframe(rows,hide_index=True,use_container_width=True,column_config={"Query":st.column_config.TextColumn("Search string",width="large")})
+        download("Download iteration history",rows,"consensus_iterations.csv")
+    best=result.best
+    if best is None:
+        st.warning("No positive-hit, warning-free strategy within the hit cap was verified. No final search exported.")
     else:
-        st.warning("No fully verified final strategy. Check PubMed matching and diagnostic status.")
-    if result.message:
-        st.caption(result.message)
-    st.markdown("#### Concept blocks and seed coverage")
-    if result.block_rows:
-        st.caption("Cluster vocabulary before final redundancy cleanup; all original terms remain available for review.")
-        import pandas as pd
-        rows=pd.DataFrame(result.block_rows)
-        def highlight(row):
-            status=row["Status"]
-            color=("#dcefe2" if status in ("AND-compatible (selected)","Required concept (selected)") else
-                   "#fff0cc" if status in ("OR fallback (selected)","Supplementary MeSH (OR fallback)") else
-                   "#e8e8e8" if status=="Supplementary vocabulary (review)" else
-                   "#f6dddd" if status=="Would exclude seeds" else "")
-            return ["background-color: "+color+"; color: #202020" if color else "" for _ in row]
-        st.dataframe(rows.style.apply(highlight,axis=1),hide_index=True,use_container_width=True,
-                     column_config={"Query":st.column_config.TextColumn("OR block",width="large")})
-        download("Download all blocks and seed coverage",result.block_rows,"consensus_cluster_coverage.csv")
-    if result.query and result.cap_status=="verified":
-        st.markdown("#### Final search string" if result.status=="complete" and result.selection=="AND" else "#### Within-cap search draft")
-        if result.selection=="AND":
-            st.caption("Concepts remain separate. The search is optimized for seed recall and vocabulary breadth within the hit cap. Any cap-related omissions are visible in the cluster audit; redundancy removal requires live PubMed checks.")
-        if "[mh]" not in result.query:
-            st.warning("No assigned MeSH is present in the selected strategy. MeSH-containing blocks that exclude seeds are not forced into the AND query.")
-        st.code(result.query,language="text")
-        st.download_button("Download PubMed search string",result.query,"consensus_cluster_query.txt",key="consensus_recall_download")
-    if result.cap_history:
-        with st.expander("Hit-cap optimization audit"):
-            st.dataframe(result.cap_history,hide_index=True,use_container_width=True)
-            download("Download hit-cap audit",result.cap_history,"consensus_hit_cap.csv")
-            if result.over_cap_query:
-                st.caption(f"Original rejected candidate: {result.over_cap_total:,} hits" if result.over_cap_total is not None else "Original unverified candidate")
-                st.code(result.over_cap_query,language="text")
-    if result.redundancy_rows:
-        st.caption(f"{len(result.redundancy_rows)} redundant TIAB clauses removed; original PubMed hit count and seed IDs retained.")
-        with st.expander("Verified redundancy cleanup"):
-            st.dataframe(result.redundancy_rows,hide_index=True,use_container_width=True)
-            download("Download redundancy audit",result.redundancy_rows,"consensus_redundancy.csv")
-            st.caption("Selected query before cleanup")
-            st.code(result.original_final_query,language="text")
-    if result.redundancy_message:
-        st.info(result.redundancy_message)
-    with st.expander("Initial query: candidate clusters AND"):
-        st.code(result.initial_query,language="text")
-    with st.expander("Cluster membership and vocabulary"):
-        retained_by_block={i:set(b) for i,b in zip(result.selected,result.final_blocks)} if result.selection=="AND" else {}
-        membership=[{"Block":i+1,"Concept":g.label,"Term":t.label,"Type":t.kind.upper(),
-                     "Harvest rank":t.rank,"Documents":t.docs,
-                     "Search forms":" OR ".join(t.clauses()),
-                     "Selected":i in result.selected,"Retained search forms":" OR ".join(c for c in t.clauses() if c in retained_by_block.get(i,set(t.clauses()))) if i in result.selected else "","AND candidate":g.eligible,"Added during recovery":t.label in g.expanded}
-                    for i,g in enumerate(result.groups) for t in g.items]
+        a,b,c=st.columns(3)
+        a.metric("Selected iteration",best.iteration)
+        b.metric("Seed recall",f"{len(best.found)}/{len(target)} ({100*len(best.found)/len(target):.1f}%)" if target else "Not verified")
+        c.metric("PubMed hits",f"{best.total:,} / {HIT_CAP:,}")
+        st.markdown("#### Final search string" if result.status=="complete" else "#### Best measured draft (not fully validated)")
+        st.code(best.query,language="text")
+        st.download_button("Download search string",best.query,"consensus_iterative_query.txt",key="consensus_recall_download")
+    shown=best or (result.attempts[-1] if result.attempts else None)
+    if shown:
+        st.markdown("#### Concept clusters")
+        st.caption(f"Iteration {shown.iteration}: all clusters are connected by AND. No post-hoc selection of blocks.")
+        membership=[{"Cluster":i+1,"Term":t.label,"Type":t.kind.upper(),"Hybrid rank":t.rank,
+                     "Documents":t.docs,"Search forms":" OR ".join(t.clauses())}
+                    for i,g in enumerate(shown.groups) for t in g.items]
         st.dataframe(membership,hide_index=True,use_container_width=True)
         download("Download cluster membership",membership,"consensus_cluster_membership.csv")
-    if result.term_rows:
-        with st.expander("Term necessity in final search"):
-            st.caption("Necessary means that removing one OR clause loses at least one currently retrieved seed. Other clauses are retained.")
-            rows=sorted(result.term_rows,key=lambda r:(r["Status"]!="Necessary for retrieved seeds",r["Concept"],r["Search term"]))
-            st.dataframe(rows,hide_index=True,use_container_width=True)
-            download("Download term necessity",rows,"consensus_term_necessity.csv")
-    with st.expander("Per-paper seed recall",expanded=bool(target and result.verified and result.found!=target)):
-        audit=[{"Rank":m["Rank"],"Title":m["Title"],"PMID":m["PMID"],
-                "Status":("Found" if str(m["PMID"]) in result.found else "Missing") if result.verified and str(m["PMID"]) in target else "Not verified"}
-               for m in matches]
-        st.dataframe(audit,hide_index=True,use_container_width=True)
-        download("Download seed recall audit",audit,"consensus_seed_recall.csv")
+        if shown.removed or shown.filtered:
+            with st.expander("Removed redundancies and filtered vocabulary"):
+                if shown.removed:
+                    st.dataframe(shown.removed,hide_index=True,use_container_width=True)
+                    download("Download redundancy audit",shown.removed,"consensus_redundancy.csv")
+                if shown.filtered:
+                    st.dataframe(shown.filtered,hide_index=True,use_container_width=True)
+        with st.expander("Per-paper seed recall",expanded=bool(target and shown.found!=target)):
+            audit=[{"Rank":m["Rank"],"Title":m["Title"],"PMID":m["PMID"],
+                    "Status":("Found" if str(m["PMID"]) in shown.found else "Missing") if str(m["PMID"]) in target else "Not verified"}
+                   for m in matches]
+            st.dataframe(audit,hide_index=True,use_container_width=True)
+            download("Download seed recall audit",audit,"consensus_seed_recall.csv")
     if result.warnings:
         with st.expander("PubMed query warnings"):
             st.dataframe(result.warnings,use_container_width=True)
-            download("Download PubMed warnings",result.warnings,"consensus_recall_warnings.csv")
-    st.caption(f"{result.calls} PubMed requests. Full seed recall is not independent sensitivity validation.")
+    st.caption(f"{result.calls} PubMed requests. Seed recall is not independent sensitivity validation.")
