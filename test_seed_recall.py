@@ -75,5 +75,41 @@ class TestSeedRecall(unittest.TestCase):
         with patch("seed_recall.time.sleep"), self.assertRaises(SearchError):
             p.matching("term",{"1","2"})
 
+
+    def test_refinement_prunes_with_full_recall(self):
+        p=FakeProbe({"a":{"1","2"},"broad":{"1","2"},"b":{"1","2"}},
+                    {"(a OR broad)\nAND\n(b)":900,
+                     "(a)\nAND\n(b)":40,"(broad)\nAND\n(b)":800})
+        r=optimize([["a","broad"],["b"]],[[],[]],{"1","2"},p,refine=True)
+        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.precision_status,"finished")
+        self.assertEqual(r.total,40)
+        self.assertEqual(r.query,"(a)\nAND\n(b)")
+        self.assertEqual(r.history[-1]["Action"],"Remove")
+    def test_refinement_replaces_broad_term(self):
+        p=FakeProbe({"broad":{"1","2"},"specific":{"1","2"},"b":{"1","2"}},
+                    {"(broad)\nAND\n(b)":900,"(specific)\nAND\n(b)":30})
+        r=optimize([["broad"],["b"]],[[Candidate("specific")],[]],{"1","2"},p,refine=True)
+        self.assertEqual(r.total,30)
+        self.assertEqual(r.query,"(specific)\nAND\n(b)")
+    def test_refinement_preserves_all_seeds(self):
+        p=FakeProbe({"a":{"1"},"broad":{"2"},"b":{"1","2"}},
+                    {"(a OR broad)\nAND\n(b)":900,"(a)\nAND\n(b)":10})
+        r=optimize([["a","broad"],["b"]],[[],[]],{"1","2"},p,refine=True)
+        self.assertEqual(r.query,"(a OR broad)\nAND\n(b)")
+        self.assertEqual(r.found,{"1","2"})
+    def test_refinement_requires_two_dimensions(self):
+        with self.assertRaises(ValueError):
+            optimize([["a"]],[[]],{"1"},FakeProbe({"a":{"1"}}),refine=True)
+    def test_refinement_rejects_duplicate_dimensions(self):
+        with self.assertRaises(ValueError):
+            optimize([["a"],["a"]],[[],[]],{"1"},FakeProbe({"a":{"1"}}),refine=True)
+    def test_refinement_budget_keeps_full_recall(self):
+        p=FakeProbe({"a":{"1"},"broad":{"1"},"b":{"1"}},budget=2)
+        r=optimize([["a","broad"],["b"]],[[],[]],{"1"},p,refine=True)
+        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.precision_status,"budget")
+        self.assertEqual(r.found,{"1"})
+
 if __name__=="__main__":
     unittest.main()
