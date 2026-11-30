@@ -333,8 +333,8 @@ def render_auto(question,papers,title_weight,min_df,mesh,matches):
             st.caption("Supporting evidence questions are searched separately, rather than restricting the main research question.")
             for label,clauses in draft.supplementary:
                 # Share the temporal concept when the main question is about change.
-                from comprehensive_search import TREND_ANCHOR
-                shared=[b for a,b in zip(draft.labels,draft.blocks) if a==TREND_ANCHOR]
+                from comprehensive_search import TREND_ANCHOR, EXPLANATION_ANCHOR
+                shared=draft.blocks if label==EXPLANATION_ANCHOR else [b for a,b in zip(draft.labels,draft.blocks) if a==TREND_ANCHOR]
                 secondary=query_for([clauses]+shared)
                 st.code(secondary,language="text")
                 st.download_button("Download supplementary query",secondary,"consensus_supplementary_query.txt",key="supplement_"+label)
