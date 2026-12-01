@@ -72,7 +72,7 @@ with hero_col:
         '<p>Search translation · Semantic reranking · Human review</p></div>',
         unsafe_allow_html=True,
     )
-st.caption("SearchBridge release 2026-12-01 · Active Consensus engine: " + CONSENSUS_ENGINE_VERSION)
+st.caption("SearchBridge release 2026-12-01 (search output fix) · Active Consensus engine: " + CONSENSUS_ENGINE_VERSION)
 SAMPLE = """(
   ((College OR university) adj2 (student* OR graduate* OR undergraduate*)).ti,ab,kf.
   OR exp Students/
