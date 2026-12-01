@@ -182,19 +182,18 @@ def render():
                     parents=relevant_parents(tree,{t:out.positions[t] for t in members})
                     children=_children(tuple(parents))
                     rows=missing_neighbors(tree,{t:out.positions[t] for t in members},children,
-                        exclude=out.anchors+[r["MeSH"] for r in out.terms])
-                    # Include terms already seen in the sample but not measured:
-                    # they are also useful as low-frequency neighbors.
-                    if not rows:
-                        rows=missing_neighbors(tree,{t:out.positions[t] for t in members},children,
-                            exclude=out.anchors+[r["MeSH"] for r in out.terms if r["Selected"]])
+                        exclude=out.anchors+[r["MeSH"] for r in out.terms if r["Selected"]])
+                    sampled={r["MeSH"]:r["Sample co-occurrence"] for r in out.terms}
+                    for r in rows:
+                        r["Sample co-occurrence"]=sampled.get(r["MeSH"],0)
+                    rows.sort(key=lambda r:(r["Sample co-occurrence"]>0,-r["Related observed terms"],r["MeSH"]))
                 st.session_state["tree_missing_options"]=(tree,rows)
                 st.session_state.pop("tree_missing_results",None)
             except (ValueError,RuntimeError) as exc:st.warning("Official neighbor lookup unavailable: "+str(exc))
         options=st.session_state.get("tree_missing_options")
         if options and options[0]==tree:
             rows=options[1]
-            _table(rows,["MeSH","Tree positions","Neighbor of","Related observed terms"])
+            _table(rows,["MeSH","Tree positions","Neighbor of","Related observed terms","Sample co-occurrence"])
             if rows:
                 labels=[r["MeSH"] for r in rows]
                 chosen=st.multiselect("Select up to 25 neighboring concepts to verify",labels,
