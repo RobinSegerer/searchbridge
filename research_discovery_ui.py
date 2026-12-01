@@ -186,7 +186,7 @@ def render():
     if out.warnings:
         with st.expander("PubMed query diagnostics (including failed counts)"):
             st.code("\n".join(out.warnings),language="text")
-    if out.complete:st.success("Exploratory analysis completed.")
+    if out.complete:st.success("Pair count analysis completed.")
     st.caption(f"{out.calls} live PubMed count requests. Network features use relevance-sorted samples; count queries use unrestricted matching records in the stated date range and MEDLINE scope.")
     primary,review,update,network,audit=st.tabs(["Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network","Methods & Audit"])
     with primary:
@@ -250,7 +250,7 @@ def render():
         _details(rows,"discovery_review_detail")
         _csv("Download review opportunities",rows,"review_opportunities.csv")
     with update:
-        rows=sorted([r for r in out.pairs if r.get("Latest synthesis publication year") is not None],key=lambda r:-r["Non-review records after latest review year"])
+        rows=sorted([r for r in out.pairs if r.get("Latest synthesis publication year") is not None],key=lambda r:-(r.get("Non-review records after latest review year") or 0))
         st.caption("Among up to eight shortlisted pairs: number of non-review records published in calendar years after the latest synthesis publication year. This is NOT a count since the last search date; verify the actual review search date and scope before proposing an update.")
         _table(rows,["A","B","Evidence syntheses","Latest synthesis publication year","Non-review records after latest review year","Broader review hits"])
         _details(rows,"discovery_update_detail")
