@@ -13,11 +13,11 @@ from term_harvesting import COMMON_CHECK_TAGS
 from semantic_ranking import _unit
 from seed_recall import SearchError, BudgetReached
 
-VERSION="1.0 — contextual gap discovery"
-SYSTEMATIC='(systematic[sb] OR "Systematic Review"[pt] OR "systematic review*"[tiab])'
-META='("Meta-Analysis"[pt] OR "meta-analy*"[tiab])'
-SCOPING='("scoping review*"[tiab] OR "Scoping Review"[pt])'
-PROTOCOL='("review protocol"[ti] OR "systematic review protocol"[ti] OR "protocol for a systematic review"[ti] OR "scoping review protocol"[ti])'
+VERSION="1.1 — count-first review discovery"
+SYSTEMATIC='(systematic[sb] OR "Systematic Review"[pt] OR (systematic[ti] AND review*[ti]))'
+META='("Meta-Analysis"[pt] OR meta-analy*[ti] OR metaanaly*[ti])'
+SCOPING='("Scoping Review"[pt] OR (scoping[ti] AND review*[ti]))'
+PROTOCOL='(review*[ti] AND protocol[ti])'
 SYNTHESIS=f"(({SYSTEMATIC} OR {META} OR {SCOPING}) NOT {PROTOCOL})"
 NONPRIMARY=f'({SYNTHESIS} OR "Review"[pt] OR "Editorial"[pt] OR "Letter"[pt] OR "Comment"[pt] OR {PROTOCOL})'
 EXCLUDE={x.casefold() for x in COMMON_CHECK_TAGS}|{"research design","models, statistical","meta-analysis as topic","systematic reviews as topic","review literature as topic","statistics as topic","reproducibility of results","methods","surveys and questionnaires"}
@@ -161,6 +161,28 @@ def latest_review_year(probe,q,start,end):
             hi=mid-1
     return lo
 
+def score_review_pairs(rows):
+    """Transparent count-based discovery ranking, with optional model bonus.
+
+    Non-review counts and synthesis hits are kept distinct from study counts.
+    Unknown counts remain unranked; zero observed reviews are valid.
+    """
+    valid=[r for r in rows if r.get("Non-review records") is not None and r.get("Evidence syntheses") is not None]
+    for r in rows:
+        n,v=r.get("Non-review records"),r.get("Evidence syntheses")
+        if n is None or v is None:
+            r["Review ranking basis"]="Incomplete PubMed counts"
+            continue
+        peers=[p for p in valid if p is not r and p["Non-review records"]>=10]
+        rate=(sum(p["Evidence syntheses"] for p in peers)+.5)/(sum(p["Non-review records"] for p in peers)+50) if len(peers)>=3 else None
+        expected=rate*n if rate is not None else None
+        deficit=max(0.,(expected-v)/sqrt(max(expected,1.))) if expected is not None else None
+        r["Expected syntheses"]=expected
+        r["Review deficit"]=deficit
+        r["Review burden (%)"]=100*v/(n+v) if n+v else None
+        r["Review opportunity score"]=log1p(n)/(1+v)*(1+log1p(max(0.,r.get("Primary residual") or 0.)))*(1+log1p(deficit or 0.))
+        r["Review ranking basis"]="Count + contextual model" if r.get("Primary residual") is not None else "Count only"
+
 def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,encoder,progress=None):
     """fetch(query,limit) returns a PubMed Retrieval. No invented terms."""
     anchors=list(dict.fromkeys(anchors))
@@ -213,51 +235,75 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
                    for t in labels]
         out.edges=[{"A":a,"B":b,"Sample co-occurrence":n} for (a,b),n in edges.most_common()]
         primary_base=nonreview(base)
-        N=checked_count(probe,primary_base)
-        marginals={}
-        for t in labels:
-            marginals[t]=checked_count(probe,and_query(primary_base,mesh(t)))
         fp={p:features(*p,labels,edges,profiles,vectors) for p in map(lambda x:_pair(*x),combinations(labels,2))}
-        # Independent calibration pairs (no anchor), selected reproducibly
-        # from the nominated candidate panel, including absent sample edges.
-        calibration_pairs=list(combinations(sorted(pool),2))
-        random.Random(42).shuffle(calibration_pairs)
-        calibration={}
-        for a,b in calibration_pairs[:min(48,len(calibration_pairs))]:
-            if progress: progress("Calibrating expected co-occurrences")
-            calibration[(a,b)]=checked_count(probe,and_query(primary_base,mesh(a),mesh(b)))
-        predict,out.model=fit_expected(calibration,fp,marginals,N)
-        dispersion=out.model.get("Dispersion",1.)
+        failures=[]
+        def count(q,label):
+            try:
+                return checked_count(probe,q)
+            except BudgetReached:
+                raise
+            except SearchError as exc:
+                failures.append({"Stage":label,"Query":q,"Error":str(exc)})
+                return None
+
+        # Always measure actual anchor pairs BEFORE expensive optional
+        # expectation-model calibration. One failed query must not hide
+        # all the other measured pairs. Unknown counts are never zero.
         targets=list(dict.fromkeys(_pair(a,b) for a in anchors for b in labels if a!=b))
         for a,b in targets:
             if progress: progress("Measuring "+a+" / "+b)
             pair=and_query(base,mesh(a),mesh(b))
             primary_q=nonreview(pair); review_q=and_query(pair,SYNTHESIS)
-            obs=checked_count(probe,primary_q)
-            rev=checked_count(probe,review_q)
             x,common,incompatible=fp[(a,b)]
-            exp=predict((a,b)) if predict else None
-            # Do not label improbable/incompatible pairs as primary gaps.
             compatible=not incompatible and (x[0]>=.35 or common>=2) and x[2]>=.15
-            residual=(obs-exp)/sqrt(max(1.,dispersion*exp)) if exp is not None else None
-            out.pairs.append({"A":a,"B":b,"Non-review records":obs,"Evidence syntheses":rev,
-                "Expected non-review":exp,"Primary residual":residual,
-                "Semantic similarity":x[0],"Shared neighbors":common,"Species overlap":x[2],
-                "Age overlap":x[3],"Compatible":bool(compatible),
-                "Primary gap score":max(0.,-residual) if compatible and exp is not None and exp>=5 else 0.,
-                "Primary query":primary_q,"Review query":review_q,"Pair query":pair})
-        # Review expectation: leave-one-pair-out empirical synthesis rate
-        # for the measured topic panel, not a universal expected rate.
+            r={"A":a,"B":b,"Non-review records":None,"Evidence syntheses":None,
+               "All indexed records":None,"Sample co-occurrence":edges[_pair(a,b)],
+               "Expected non-review":None,"Primary residual":None,
+               "Semantic similarity":x[0],"Shared neighbors":common,"Species overlap":x[2],
+               "Age overlap":x[3],"Compatible":bool(compatible),"Species conflict":incompatible,
+               "Primary gap score":0.,"Expected syntheses":None,"Review deficit":None,
+               "Review opportunity score":None,"Review burden (%)":None,"Review ranking basis":"Counts pending",
+               "Primary query":primary_q,"Review query":review_q,"Pair query":pair}
+            out.pairs.append(r)
+            r["All indexed records"]=count(pair,"Pair total")
+            r["Non-review records"]=count(primary_q,"Non-review count")
+            r["Evidence syntheses"]=count(review_q,"Synthesis count")
+        # A failed model fit or marginal/calibration query should not erase
+        # the already measured review evidence. Fit only on valid counts.
+        N=count(primary_base,"Corpus size")
+        marginals={t:count(and_query(primary_base,mesh(t)),"Marginal: "+t) for t in labels}
+        calibration_pairs=list(combinations(sorted(pool),2))
+        random.Random(42).shuffle(calibration_pairs)
+        calibration={}
+        for a,b in calibration_pairs[:min(48,len(calibration_pairs))]:
+            if not N or marginals[a] is None or marginals[b] is None:
+                continue
+            if progress: progress("Calibrating expected co-occurrences")
+            val=count(and_query(primary_base,mesh(a),mesh(b)),"Calibration pair")
+            if val is not None:calibration[(a,b)]=val
+        try:
+            predict,out.model=fit_expected(calibration,fp,marginals,N or 0)
+        except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
+            predict=None
+            out.model={"Status":"Calibration unavailable","Error":str(exc)}
+        dispersion=out.model.get("Dispersion",1.)
         for r in out.pairs:
-            peers=[p for p in out.pairs if p is not r and p["Compatible"] and p["Non-review records"]>=10]
-            rate=(sum(p["Evidence syntheses"] for p in peers)+.5)/(sum(p["Non-review records"] for p in peers)+50) if len(peers)>=3 else None
-            expected=rate*r["Non-review records"] if rate is not None else None
-            r["Expected syntheses"]=expected
-            r["Review deficit"]=max(0.,(expected-r["Evidence syntheses"])/sqrt(max(expected or 0,1))) if expected is not None else None
-            r["Review opportunity score"]=(r["Review deficit"] or 0.)*log1p(max(0.,r["Primary residual"] or 0.)) if r["Compatible"] and r["Non-review records"]>=10 else 0.
+            a,b=r["A"],r["B"]; obs=r["Non-review records"]
+            exp=predict((a,b)) if predict and marginals[a] is not None and marginals[b] is not None else None
+            residual=(obs-exp)/sqrt(max(1.,dispersion*exp)) if exp is not None and obs is not None else None
+            r["Expected non-review"]=exp
+            r["Primary residual"]=residual
+            r["Primary gap score"]=max(0.,-residual) if r["Compatible"] and residual is not None and exp>=5 else 0.
+        # Review analysis is count-first, not gated by embedding similarity.
+        # A well-populated observed pair already provides empirical evidence
+        # of co-occurrence. Score = screening-volume proxy with a penalty
+        # for existing reviews; positive contextual residual and local review
+        # deficit improve the priority, but cannot make an unfit model hide it.
+        score_review_pairs(out.pairs)
+        out.warnings.extend(str(x) for x in failures)
         # Detailed checks only for high-priority pairs, to bound API calls.
-        shortlist=sorted([r for r in out.pairs if r["Compatible"]],key=lambda r:(-r["Review opportunity score"],-r["Non-review records"]))[:8]
-        update_shortlist=sorted([r for r in out.pairs if r["Compatible"] and r["Evidence syntheses"]>0],key=lambda r:-r["Non-review records"])[:8]
+        shortlist=sorted([r for r in out.pairs if r["Non-review records"] is not None and r["Evidence syntheses"] is not None and r["Non-review records"]>0],key=lambda r:(-(r["Review opportunity score"] or 0),-r["Non-review records"]))[:8]
+        update_shortlist=sorted([r for r in out.pairs if (r["Evidence syntheses"] or 0)>0 and r["Non-review records"] is not None],key=lambda r:-r["Non-review records"])[:8]
         for r in shortlist:
             q=r["Pair query"]
             r["Systematic review hits"]=checked_count(probe,and_query(q,f"({SYSTEMATIC} NOT {PROTOCOL})"))
@@ -287,7 +333,7 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
             index={_pair(r["A"],r["B"]):r for r in out.pairs}
             for c in pool:
                 ra,rb=(index[_pair(a,c)] for a in anchors)
-                if ra["Compatible"] and rb["Compatible"]:
+                if ra["Compatible"] and rb["Compatible"] and ra["Non-review records"] is not None and rb["Non-review records"] is not None:
                     candidates.append((min(ra["Non-review records"],rb["Non-review records"]),c,ra,rb))
             for _,c,ra,rb in sorted(candidates,key=lambda x:(-x[0],x[1]))[:8]:
                 q=and_query(base,*(mesh(t) for t in anchors+[c]))
@@ -295,7 +341,9 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
                     "B + candidate":rb["Non-review records"],"A + B + candidate":checked_count(probe,nonreview(q)),
                     "Evidence syntheses":checked_count(probe,and_query(q,SYNTHESIS)),
                     "Primary query":nonreview(q),"Review query":and_query(q,SYNTHESIS)})
-        out.complete=True
+        out.complete=all(r["Non-review records"] is not None and r["Evidence syntheses"] is not None for r in out.pairs)
+        if not out.complete:
+            out.error="Some PubMed pair counts could not be verified. Available counts are retained; missing values are not zeros."
     except (SearchError,ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
         out.error=str(exc) or type(exc).__name__
     finally:
