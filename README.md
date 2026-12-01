@@ -177,13 +177,13 @@ Connect this GitHub repository to [Streamlit Community Cloud](https://share.stre
 No generative LLM or paid API key is required. The MeSH expansion feature needs a working connection to the public NLM MeSH RDF API; if it is unavailable, SearchBridge reports the error and does not invent hierarchy terms.
 
 
-## Research Discovery Lab (v2.1)
+## Research Discovery Lab (v2.2)
 
 The active interface is a descriptive four-tab MeSH co-occurrence explorer, without embeddings, prediction models or statistical clustering.
 
 1. **MeSH terms:** nominate descriptors from a relevance-sorted PubMed corpus (default 1,000 records, configurable to 10,000). Measure the top 50 descriptors by default, configurable to 150, using the complete indexed PubMed scope and exact MeSH queries. If the entire corpus was retrieved, unique PMID counts are exact locally. All harvested sample terms are downloadable.
 2. **MeSH clusters:** group the measured descriptors by prefixes of official current MeSH tree numbers (default depth 1, e.g. F01). Descriptors with multiple tree positions may belong to multiple branches. Cluster counts use a union of the measured members, not a sum.
-3. **Systematic reviews:** apply `systematic[sb] OR "Systematic Review"[pt] OR "Meta-Analysis"[pt]` to the same term and cluster queries; inspect each cluster's terms and zero review-filter hits.
+3. **Systematic reviews:** apply `systematic[sb] OR "Systematic Review"[pt] OR "Meta-Analysis"[pt]` to the same term and cluster queries; inspect each cluster's terms and zero review-filter hits. Every review query explicitly requires the target descriptor(s) AND the OR-linked measured cluster members AND the review filter, with the same scope. The review panel shows the target-only reference count, exact member list, full executed queries and PubMed links. Counts exceeding the enclosing target or pair count, or a cluster count below a verified member count, are flagged as unverified.
 4. **Missing MeSH terms:** choose a cluster and load every official descriptor below its exact tree position, including its root. For unobserved descriptors, verify zero co-occurrences in the full target scope. If the harvested corpus is complete, set difference gives the answer directly; otherwise recursively partition OR batches to verify zero counts. Failed queries and budget-limited terms are not reported as zero.
 
 One or two exact preferred target descriptors (two targets joined by AND), optional year bounds (default 1900 through current year). All co-occurrences include all publication types; the separate review column is a filter count, not a screened set. Common check tags and selected generic headings are excluded. Counts concern exact non-exploded headings in MEDLINE-indexed PubMed records, not all research. Branch counts refer to measured harvested terms, while missing-term verification uses the complete official branch. The legacy statistical-discovery modules are retained only for compatibility and tests.
