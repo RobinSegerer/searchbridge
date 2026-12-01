@@ -1,0 +1,69 @@
+import unittest
+from types import SimpleNamespace
+from mesh_tree_discovery import (cluster_members,missing_neighbors,relevant_parents,
+    harvest_landscape,measure_landscape,measure_missing,REVIEW_FILTER)
+from seed_recall import SearchError
+
+def record(i,terms):return SimpleNamespace(fields={"ID":[str(i)],"MH":terms})
+
+class Probe:
+    warnings=[]
+    def __init__(self):self.queries=[]
+    def count(self,q):
+        self.queries.append(q)
+        if " NOT (" not in q and "systematic[sb]" in q:return 2
+        if '"Missing"[mh:noexp]' in q and '"Self Concept"[mh:noexp]' in q:return 0
+        if q.count("[mh:noexp]")==0:return 100000
+        if q.count("[mh:noexp]")==1:return 1000
+        return 50
+
+class TreeDiscoveryTests(unittest.TestCase):
+    def test_polyhierarchy(self):
+        pos={"X":["F01.100.200","F02.300.400"],"Y":["F01.100.300"],"Z":[]}
+        self.assertEqual(cluster_members(pos,2),{"F01.100":["X","Y"],"F02.300":["X"]})
+        self.assertEqual(cluster_members(pos,1),{"F01":["X","Y"],"F02":["X"]})
+
+    def test_missing_uses_only_real_neighbor_positions(self):
+        pos={"X":["F01.100.200"],"Y":["F01.100.300"]}
+        self.assertEqual(relevant_parents("F01.100",pos),["F01.100","F01.100.200","F01.100.300"])
+        rows=missing_neighbors("F01.100",pos,[
+            {"MeSH":"X","Tree":"F01.100.200","Parent":"F01.100"},
+            {"MeSH":"Missing","Tree":"F01.100.400","Parent":"F01.100"},
+            {"MeSH":"Child of X","Tree":"F01.100.200.100","Parent":"F01.100.200"},
+            {"MeSH":"Unrelated","Tree":"F02.100.200","Parent":"F02.100"}])
+        self.assertEqual([r["MeSH"] for r in rows],["Missing","Child of X"])
+        self.assertEqual(rows[0]["Neighbor of"],"X; Y")
+
+    def test_measure_and_cluster_union(self):
+        records=[record(1,["Self Concept","X","Y","Humans"]),record(2,["Self Concept","X"]),
+                 record(2,["Self Concept","X"])]
+        out=harvest_landscape(["Self Concept"],2010,2025,50,10,2,
+              lambda q,n:SimpleNamespace(records=records,candidate_count=500,translation="translated"),
+              positions_fn=lambda labels:{"X":["F01.100.200","F02.300"],"Y":["F01.100.300"]},
+              labels_fn=lambda trees:{t:"Branch "+t for t in trees})
+        self.assertEqual(out.sample["MeSH-indexed"],2)
+        self.assertEqual(out.terms[0]["Sample co-occurrence"],2)
+        self.assertEqual(len(out.groups),2)
+        p=Probe()
+        measure_landscape(out,p)
+        self.assertTrue(all(r.get("Non-review co-occurrence") is not None for r in out.terms))
+        self.assertIn('"X"[mh:noexp] OR "Y"[mh:noexp]',out.clusters[0]["Review query"])
+        rows=measure_missing(out,"F01.100",[{"MeSH":"Missing","Neighbor of":"X; Y"}],p)
+        self.assertEqual(rows[0]["Non-review co-occurrence"],0)
+        self.assertEqual(rows[0]["Peer comparison terms"],2)
+        self.assertEqual(rows[0]["Gap status"],"Potential gap — zero despite cluster expectation")
+        self.assertEqual(rows[0]["Expected (cluster peer baseline)"],50)
+
+    def test_unknown_count_is_not_zero(self):
+        class Fail(Probe):
+            def count(self,q):raise SearchError("Failed query")
+        records=[record(1,["Self Concept","X"])]
+        out=harvest_landscape(["Self Concept"],2010,2025,50,10,2,
+            lambda q,n:SimpleNamespace(records=records,candidate_count=1),
+            positions_fn=lambda labels:{"X":["F01.100"]},labels_fn=lambda trees:{})
+        measure_landscape(out,Fail())
+        self.assertIsNone(out.terms[0]["Systematic review / meta-analysis"])
+        self.assertFalse(out.terms[0]["Review lead"])
+        self.assertTrue(out.errors)
+
+if __name__=="__main__":unittest.main()
