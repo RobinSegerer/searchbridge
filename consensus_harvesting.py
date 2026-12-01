@@ -11,7 +11,7 @@ import streamlit as st
 from server_secrets import secret
 from auto_query import group_text
 from seed_recall import PubMedProbe
-from backward_cluster_search import run_backward, display_candidate, ENGINE_VERSION as CLUSTER_ENGINE_VERSION, HIT_CAP, DEFAULT_TIAB, DEFAULT_MESH, MAX_FINAL_CLUSTERS
+from backward_cluster_search import run_backward, display_candidate, ranked_candidates, candidate_eligible, ENGINE_VERSION as CLUSTER_ENGINE_VERSION, HIT_CAP, DEFAULT_TIAB, DEFAULT_MESH, MAX_FINAL_CLUSTERS
 from concept_similarity import load_mesh_metadata
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
@@ -300,7 +300,7 @@ def render():
 def render_auto(question,papers,text_rows,mesh_rows,matches):
     st.markdown("#### Automatic search strategy")
     st.caption("Search engine: "+CLUSTER_ENGINE_VERSION)
-    st.caption("Cluster seed-derived TIAB and MeSH vocabulary once, connect all concept blocks with AND, then remove the block with the lowest mean semantic relevance to the research question at each step. Remaining blocks are unchanged.")
+    st.caption("Cluster seed-derived TIAB and MeSH vocabulary once, then measure the entire backward-elimination path. Compare the three highest-ranked AND strategies; single-block results are shown only for comparison.")
     target={str(m["PMID"]) for m in matches if re.fullmatch(r"[1-9]\d*",str(m.get("PMID","")))}
     with st.expander("Initial vocabulary",expanded=False):
         tiab_limit=st.number_input("Top hybrid-ranked TIAB families",min_value=10,max_value=150,value=DEFAULT_TIAB,step=10,key="consensus_backward_tiab")
@@ -319,7 +319,7 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
             st.session_state.pop("consensus_rank_signature",None)
             st.rerun()
     button=st.button("Generate and validate clustered PubMed search",type="primary",key="consensus_auto_generate",disabled=not hybrid_ok)
-    st.caption(f"{len(target)} verified PubMed seeds out of {len(papers)} Consensus papers. Final strategy: at most {MAX_FINAL_CLUSTERS} concept blocks and {HIT_CAP:,} hits.")
+    st.caption(f"{len(target)} verified PubMed seeds out of {len(papers)} Consensus papers. Validated strategy: 2–{MAX_FINAL_CLUSTERS} concept blocks and at most {HIT_CAP:,} hits.")
     if button:
         st.session_state.pop("consensus_recall_result",None)
         with st.spinner("Preparing semantic clustering…"):
@@ -352,36 +352,56 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
     else:
         st.warning(result.message or "No complete strategy verified.")
     st.caption(f"Initial vocabulary: {result.tiab} TIAB families and {result.mesh} MeSH descriptors before filtering and redundancy checks.")
-    # Show the search itself first, including measured diagnostic drafts
-    # that could not pass the final recall/count/cluster checks.
+    # Compare the strongest distinct AND candidates, not the broad
+    # one-block end point. Noncompliant drafts are clearly marked.
+    candidates=ranked_candidates(result)
     best=display_candidate(result)
     if best is not None:
-        st.markdown("#### Final search string" if result.status=="complete" and result.best is best else "#### Best measured search string (draft)")
-        reasons=[]
-        if target and best.found!=target:
-            reasons.append(f"{len(target-best.found)} verified seed papers missing")
-        if not target:
-            reasons.append("No verified seed IDs")
-        if best.total>HIT_CAP:
-            reasons.append(f"Exceeds {HIT_CAP:,}-hit cap")
-        if best.total==0:
-            reasons.append("Zero PubMed hits")
-        if len(best.groups)>MAX_FINAL_CLUSTERS:
-            reasons.append(f"More than {MAX_FINAL_CLUSTERS} concept blocks")
-        if best.warning:
-            reasons.append(best.warning)
-        if reasons:
-            st.warning("Not fully validated: "+"; ".join(reasons)+".")
-        a,b,c,d=st.columns(4)
-        a.metric("Selected step",best.iteration)
-        b.metric("Seed recall",f"{len(best.found)}/{len(target)} ({100*len(best.found)/len(target):.1f}%)" if target else "Not verified")
-        c.metric("PubMed hits",f"{best.total:,}")
-        d.metric("Concept blocks",len(best.groups))
-        st.code(best.query,language="text")
-        filename="consensus_backward_query.txt" if result.status=="complete" else "consensus_backward_draft.txt"
-        st.download_button("Download search string",best.query,filename,key="consensus_recall_download")
-        if len(best.groups)==1:
-            st.warning("Only one concept block remains. Review whether the strategy still represents the research question.")
+        st.markdown("#### Top search strings" if candidates else "#### Measured diagnostic search string")
+        if len(candidates)<3:
+            st.caption(f"{len(candidates)} distinct positive-hit, warning-free AND strategies available. Single-block queries are diagnostic only.")
+        shown_candidates=candidates or [best]
+        if candidates:
+            comparison=[{"Rank":i+1,"AND blocks":len(a.groups),"PubMed hits":a.total,
+                         "Seeds found":f"{len(a.found)}/{len(target)}" if target else "Not verified",
+                         "Recall (%)":round(100*len(a.found)/len(target),1) if target else None,
+                         "Status":("Validated" if target and a.found==target and candidate_eligible(a)
+                                   else "Within constraints — draft" if candidate_eligible(a)
+                                   else "Outside constraints — diagnostic")}
+                        for i,a in enumerate(candidates)]
+            st.dataframe(comparison,hide_index=True,use_container_width=True)
+            download("Download candidate comparison",comparison,"consensus_top_searches.csv")
+        for idx,a in enumerate(shown_candidates,1):
+            validated=bool(target and a.found==target and candidate_eligible(a))
+            title=(f"Search string {idx} — {len(a.groups)} blocks · {a.total:,} hits" if candidates else
+                   f"Diagnostic — {len(a.groups)} blocks · {a.total:,} hits")
+            with st.expander(title,expanded=idx==1):
+                if validated:
+                    st.success("All verified seeds retrieved within constraints.")
+                reasons=[]
+                if target and a.found!=target:
+                    reasons.append(f"{len(target-a.found)} verified seed papers missing")
+                if not target:
+                    reasons.append("No verified seed IDs")
+                if a.total>HIT_CAP:
+                    reasons.append(f"Exceeds {HIT_CAP:,}-hit cap")
+                if a.total==0:
+                    reasons.append("Zero PubMed hits")
+                if len(a.groups)>MAX_FINAL_CLUSTERS:
+                    reasons.append(f"More than {MAX_FINAL_CLUSTERS} concept blocks")
+                if len(a.groups)<2:
+                    reasons.append("Single concept only; no AND")
+                if a.warning:
+                    reasons.append(a.warning)
+                if reasons:
+                    st.warning("Draft / diagnostic: "+"; ".join(reasons)+".")
+                st.caption(f"Seed recall: {len(a.found)}/{len(target)} ({100*len(a.found)/len(target):.1f}%)" if target else "Seed recall not verified")
+                st.code(a.query,language="text")
+                st.download_button("Download search string",a.query,
+                    f"consensus_search_{idx}{'' if validated else '_draft'}.txt",
+                    key=f"consensus_recall_download_{idx}")
+        if candidates:
+            st.caption("Ranking: compliant AND strategies first, then seed recall, then fewer PubMed hits. Over-cap alternatives are never considered validated.")
     elif result.initial_blocks:
         from seed_recall import query_for
         q=query_for([b.clauses() for b in result.initial_blocks])
@@ -391,6 +411,31 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
         st.download_button("Download unverified draft",q,"consensus_unverified_draft.txt",key="consensus_recall_download")
     else:
         st.warning("No search string could be constructed. See the error or vocabulary information above.")
+    if result.attempts:
+        import altair as alt
+        import pandas as pd
+        st.markdown("#### Retrieval by number of AND blocks")
+        chart_rows=[{"Blocks":len(a.groups),"PubMed hits":a.total,
+                     "Seed recall (%)":100*len(a.found)/len(target) if target else None,
+                     "Seeds":f"{len(a.found)}/{len(target)}" if target else "Not verified",
+                     "Added block":next((b.label for b in a.groups if b.id not in
+                        {g.id for g in result.attempts[j+1].groups}),"") if j+1<len(result.attempts) else "Starting block(s)",
+                     "Query warning":a.warning or "None"}
+                    for j,a in enumerate(result.attempts)]
+        chart_data=pd.DataFrame(chart_rows)
+        x=alt.X("Blocks:Q",title="Number of OR blocks connected by AND",axis=alt.Axis(tickMinStep=1,format="d"))
+        line=alt.Chart(chart_data).mark_line(point=True).encode(
+            x=x,y=alt.Y("PubMed hits:Q",scale=alt.Scale(type="symlog",constant=1),title="PubMed hits (symlog scale)"),
+            tooltip=["Blocks:Q","PubMed hits:Q","Seeds:N","Added block:N","Query warning:N"])
+        cap_line=alt.Chart(pd.DataFrame({"Limit":[HIT_CAP]})).mark_rule(strokeDash=[5,4],color="#bf4848").encode(y="Limit:Q")
+        st.altair_chart((line+cap_line).properties(height=280),use_container_width=True)
+        st.caption("Actual unrestricted PubMed counts; dashed line = 7,500 hits. Read from left to right: each point adds the next block in descending topic relevance. The symlog axis displays both zero and very large counts.")
+        if target:
+            recall=alt.Chart(chart_data).mark_line(point=True).encode(
+                x=x,y=alt.Y("Seed recall (%):Q",scale=alt.Scale(domain=[0,100]),title="Verified seed recall (%)"),
+                tooltip=["Blocks:Q","Seeds:N","Seed recall (%):Q","Added block:N"])
+            st.altair_chart(recall.properties(height=190),use_container_width=True)
+        download("Download retrieval curve",chart_rows,"consensus_retrieval_curve.csv")
     rows=[{"Step":a.iteration,"Removed cluster":f"C{a.removed_block.id}: {a.removed_block.label}" if a.removed_block else "None (initial)",
            "Removed mean relevance":round(a.removed_block.relevance,4) if a.removed_block else None,
            "Clusters remaining":len(a.groups),"Retained clauses":sum(len(g.clauses()) for g in a.groups),
