@@ -17,8 +17,8 @@ VERSION="1.0 — contextual gap discovery"
 SYSTEMATIC='(systematic[sb] OR "Systematic Review"[pt] OR "systematic review*"[tiab])'
 META='("Meta-Analysis"[pt] OR "meta-analy*"[tiab])'
 SCOPING='("scoping review*"[tiab] OR "Scoping Review"[pt])'
-SYNTHESIS=f"({SYSTEMATIC} OR {META} OR {SCOPING})"
-PROTOCOL='("review protocol"[tiab] OR "systematic review protocol"[tiab] OR "protocol for a systematic review"[tiab])'
+PROTOCOL='("review protocol"[ti] OR "systematic review protocol"[ti] OR "protocol for a systematic review"[ti] OR "scoping review protocol"[ti])'
+SYNTHESIS=f"(({SYSTEMATIC} OR {META} OR {SCOPING}) NOT {PROTOCOL})"
 NONPRIMARY=f'({SYNTHESIS} OR "Review"[pt] OR "Editorial"[pt] OR "Letter"[pt] OR "Comment"[pt] OR {PROTOCOL})'
 EXCLUDE={x.casefold() for x in COMMON_CHECK_TAGS}|{"research design","models, statistical","meta-analysis as topic","systematic reviews as topic","review literature as topic","statistics as topic","reproducibility of results","methods","surveys and questionnaires"}
 AGE={"infant","infant, newborn","child","child, preschool","adolescent","young adult","adult","middle aged","aged","aged, 80 and over"}
@@ -42,7 +42,8 @@ def nonreview(q):
 def checked_count(probe,q):
     n=probe.count(q)
     # PhraseNotFound, FieldNotFound and similar errors make a zero unsafe.
-    warnings=[w for w in getattr(probe,"warnings",[]) if w.get("Query")==q]
+    warnings=[w for w in getattr(probe,"warnings",[]) if w.get("Query")==q
+              and not (w.get("Warning type","").lower()=="outputmessage" and "no items found" in w.get("Details","").lower())]
     if warnings:
         raise SearchError("PubMed query warning; count not treated as evidence: "+str(warnings[0].get("Warning type","unknown")))
     return n
@@ -253,14 +254,15 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
             expected=rate*r["Non-review records"] if rate is not None else None
             r["Expected syntheses"]=expected
             r["Review deficit"]=max(0.,(expected-r["Evidence syntheses"])/sqrt(max(expected or 0,1))) if expected is not None else None
-            r["Review opportunity score"]=(r["Review deficit"] or 0.)*log1p(max(0.,r["Primary residual"] or 0.)+1) if r["Compatible"] and r["Non-review records"]>=10 else 0.
+            r["Review opportunity score"]=(r["Review deficit"] or 0.)*log1p(max(0.,r["Primary residual"] or 0.)) if r["Compatible"] and r["Non-review records"]>=10 else 0.
         # Detailed checks only for high-priority pairs, to bound API calls.
-        shortlist=sorted(out.pairs,key=lambda r:(-r["Review opportunity score"],-r["Non-review records"]))[:min(8,len(out.pairs))]
+        shortlist=sorted([r for r in out.pairs if r["Compatible"]],key=lambda r:(-r["Review opportunity score"],-r["Non-review records"]))[:8]
+        update_shortlist=sorted([r for r in out.pairs if r["Compatible"] and r["Evidence syntheses"]>0],key=lambda r:-r["Non-review records"])[:8]
         for r in shortlist:
             q=r["Pair query"]
-            r["Systematic review hits"]=checked_count(probe,and_query(q,SYSTEMATIC))
-            r["Meta-analysis hits"]=checked_count(probe,and_query(q,META))
-            r["Scoping review hits"]=checked_count(probe,and_query(q,SCOPING))
+            r["Systematic review hits"]=checked_count(probe,and_query(q,f"({SYSTEMATIC} NOT {PROTOCOL})"))
+            r["Meta-analysis hits"]=checked_count(probe,and_query(q,f"({META} NOT {PROTOCOL})"))
+            r["Scoping review hits"]=checked_count(probe,and_query(q,f"({SCOPING} NOT {PROTOCOL})"))
             r["Protocol hits"]=checked_count(probe,and_query(q,PROTOCOL))
             # Wider review check includes literal labels in TIAB, and
             # unindexed records. This is still not a comprehensive search.
@@ -273,10 +275,11 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
                 if isinstance(exc,BudgetReached): raise
                 r["Broader review hits"]=None
                 out.warnings.append("Broader literal TIAB review check unavailable for "+r["A"]+" / "+r["B"])
-            if r["Evidence syntheses"]:
-                y=latest_review_year(probe,q,start,end)
-                r["Latest synthesis publication year"]=y
-                r["Non-review records after latest review year"]=checked_count(probe,nonreview(and_query(q,f'("{y+1}/01/01"[dp] : "{end}/12/31"[dp])'))) if y is not None and y<end else 0
+        for r in update_shortlist:
+            q=r["Pair query"]
+            y=latest_review_year(probe,q,start,end)
+            r["Latest synthesis publication year"]=y
+            r["Non-review records after latest review year"]=checked_count(probe,nonreview(and_query(q,f'("{y+1}/01/01"[dp] : "{end}/12/31"[dp])'))) if y is not None and y<end else 0
         if len(anchors)==2:
             # Verify three-way bridges, including candidates with two strong
             # bilateral links but few articles covering all three concepts.
