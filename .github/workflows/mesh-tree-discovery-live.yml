@@ -1,0 +1,52 @@
+name: Live MeSH tree discovery
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/mesh-tree-discovery-live.yml
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-ci.txt
+      - name: Verify official MeSH branches and real PubMed counts
+        run: |
+          python - <<'PY'
+          from mesh_tree_discovery import harvest_landscape, measure_landscape, relevant_parents, child_positions, missing_neighbors, measure_missing
+          from pubmed_proximity import fetch_pubmed_candidates
+          from seed_recall import PubMedProbe
+          out=harvest_landscape(["Adverse Childhood Experiences"],2010,2025,50,10,2,fetch_pubmed_candidates)
+          print("Sample:",out.sample)
+          print("Positions:",out.positions)
+          print("Groups:",out.groups)
+          print("Errors:",out.errors)
+          assert len(out.positions)>=5 and len(out.groups)>=2, out.errors
+          assert any(r["Cluster"]!=r["Tree"] for r in out.clusters),out.errors
+          p=PubMedProbe(budget=150)
+          try:
+              measure_landscape(out,p)
+              print("Measured:",[(r["MeSH"],r.get("Non-review co-occurrence"),r.get("Systematic review / meta-analysis")) for r in out.terms if r["Selected"]])
+              print("Cluster counts:",[(r["Cluster"],r.get("Non-review co-occurrence"),r.get("Systematic review / meta-analysis")) for r in out.clusters])
+              print("Errors:",out.errors)
+              assert any(r.get("Non-review co-occurrence",0) for r in out.terms)
+              assert any(r.get("Systematic review / meta-analysis") is not None for r in out.terms)
+              assert any(r.get("Systematic review / meta-analysis") is not None for r in out.clusters)
+              tree=max(out.groups,key=lambda k:len(out.groups[k]))
+              positions={t:out.positions[t] for t in out.groups[tree]}
+              children=child_positions(relevant_parents(tree,positions))
+              print("Official children:",children[:10])
+              assert children
+              candidates=missing_neighbors(tree,positions,children,out.anchors+[r["MeSH"] for r in out.terms if r["Selected"]])
+              print("Unmeasured neighbors:",candidates[:5])
+              assert candidates
+              results=measure_missing(out,tree,candidates[:2],p)
+              print("Measured neighbors:",results)
+              assert any(r["Non-review co-occurrence"] is not None for r in results)
+          finally:
+              p.close()
+          PY
