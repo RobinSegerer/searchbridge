@@ -243,7 +243,9 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
             except BudgetReached:
                 raise
             except SearchError as exc:
-                failures.append({"Stage":label,"Query":q,"Error":str(exc)})
+                failure={"Stage":label,"Query":q,"Error":str(exc)}
+                failures.append(failure)
+                out.warnings.append(str(failure))
                 return None
 
         # Always measure actual anchor pairs BEFORE expensive optional
@@ -300,16 +302,15 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
         # for existing reviews; positive contextual residual and local review
         # deficit improve the priority, but cannot make an unfit model hide it.
         score_review_pairs(out.pairs)
-        out.warnings.extend(str(x) for x in failures)
         # Detailed checks only for high-priority pairs, to bound API calls.
         shortlist=sorted([r for r in out.pairs if r["Non-review records"] is not None and r["Evidence syntheses"] is not None and r["Non-review records"]>0],key=lambda r:(-(r["Review opportunity score"] or 0),-r["Non-review records"]))[:8]
         update_shortlist=sorted([r for r in out.pairs if (r["Evidence syntheses"] or 0)>0 and r["Non-review records"] is not None],key=lambda r:-r["Non-review records"])[:8]
         for r in shortlist:
             q=r["Pair query"]
-            r["Systematic review hits"]=checked_count(probe,and_query(q,f"({SYSTEMATIC} NOT {PROTOCOL})"))
-            r["Meta-analysis hits"]=checked_count(probe,and_query(q,f"({META} NOT {PROTOCOL})"))
-            r["Scoping review hits"]=checked_count(probe,and_query(q,f"({SCOPING} NOT {PROTOCOL})"))
-            r["Protocol hits"]=checked_count(probe,and_query(q,PROTOCOL))
+            r["Systematic review hits"]=count(and_query(q,f"({SYSTEMATIC} NOT {PROTOCOL})"),"Systematic review count")
+            r["Meta-analysis hits"]=count(and_query(q,f"({META} NOT {PROTOCOL})"),"Meta-analysis count")
+            r["Scoping review hits"]=count(and_query(q,f"({SCOPING} NOT {PROTOCOL})"),"Scoping review count")
+            r["Protocol hits"]=count(and_query(q,PROTOCOL),"Protocol count")
             # Wider review check includes literal labels in TIAB, and
             # unindexed records. This is still not a comprehensive search.
             wide=and_query(scope(start,end).split(" AND medline[sb]")[0],
@@ -323,9 +324,15 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
                 out.warnings.append("Broader literal TIAB review check unavailable for "+r["A"]+" / "+r["B"])
         for r in update_shortlist:
             q=r["Pair query"]
-            y=latest_review_year(probe,q,start,end)
+            try:
+                y=latest_review_year(probe,q,start,end)
+            except BudgetReached:
+                raise
+            except SearchError as exc:
+                out.warnings.append("Latest review year unavailable for "+r["A"]+" / "+r["B"]+": "+str(exc))
+                continue
             r["Latest synthesis publication year"]=y
-            r["Non-review records after latest review year"]=checked_count(probe,nonreview(and_query(q,f'("{y+1}/01/01"[dp] : "{end}/12/31"[dp])'))) if y is not None and y<end else 0
+            r["Non-review records after latest review year"]=count(nonreview(and_query(q,f'("{y+1}/01/01"[dp] : "{end}/12/31"[dp])')),"Later records") if y is not None and y<end else (0 if y==end else None)
         if len(anchors)==2:
             # Verify three-way bridges, including candidates with two strong
             # bilateral links but few articles covering all three concepts.
@@ -338,8 +345,8 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
             for _,c,ra,rb in sorted(candidates,key=lambda x:(-x[0],x[1]))[:8]:
                 q=and_query(base,*(mesh(t) for t in anchors+[c]))
                 out.bridges.append({"Candidate":c,"A + candidate":ra["Non-review records"],
-                    "B + candidate":rb["Non-review records"],"A + B + candidate":checked_count(probe,nonreview(q)),
-                    "Evidence syntheses":checked_count(probe,and_query(q,SYNTHESIS)),
+                    "B + candidate":rb["Non-review records"],"A + B + candidate":count(nonreview(q),"Three-way count"),
+                    "Evidence syntheses":count(and_query(q,SYNTHESIS),"Three-way syntheses"),
                     "Primary query":nonreview(q),"Review query":and_query(q,SYNTHESIS)})
         out.complete=all(r["Non-review records"] is not None and r["Evidence syntheses"] is not None for r in out.pairs)
         if not out.complete:
@@ -347,6 +354,7 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
     except (SearchError,ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
         out.error=str(exc) or type(exc).__name__
     finally:
+        score_review_pairs(out.pairs)
         out.calls=getattr(probe,"calls",0)
         out.warnings.extend(str(w) for w in getattr(probe,"warnings",[]))
     return out
