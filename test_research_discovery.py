@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from collections import Counter
 from itertools import combinations
 from research_discovery import (features, fit_expected, sampled_network,
-    run_discovery, latest_review_year, checked_count, SYNTHESIS, mesh, score_review_pairs)
+    run_discovery, latest_review_year, checked_count, SYNTHESIS, mesh, score_review_pairs, harvest_candidates)
 from seed_recall import SearchError
 import re
 
@@ -121,6 +121,33 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(out.complete)
         self.assertTrue(all(r["Non-review records"]==35 and r["Evidence syntheses"] is None for r in out.pairs))
         self.assertTrue(all(r["Review opportunity score"] is None for r in out.pairs))
+
+    def test_harvest_without_review_filters_or_model(self):
+        def fetch(q,n):
+            self.assertNotIn("systematic[sb]",q)
+            self.assertNotIn(" NOT ",q)
+            if '"Self Concept"[mh:noexp]' not in q:
+                raise SearchError("Simulated second-hop failure")
+            return SimpleNamespace(records=[record(1,["Self Concept","Humans","Depression","Anxiety"]),
+                                             record(2,["Self Concept","Humans","Depression","Memory"])],
+                                   candidate_count=200)
+        out,records,pool=harvest_candidates(["Self Concept"],2000,2010,50,6,fetch)
+        self.assertEqual(len(records),2)
+        self.assertEqual(set(pool),{"Depression","Anxiety","Memory"})
+        self.assertEqual(out.samples[0]["Distinct candidate terms"],3)
+        self.assertEqual(out.samples[0]["MeSH-indexed"],2)
+        self.assertTrue(out.warnings)
+        self.assertFalse(out.error)
+
+    def test_no_embeddings_still_measures_review_pairs(self):
+        labels=["Self Concept","Depression","Anxiety","Social Support","Resilience, Psychological","Memory","Emotions","Education"]
+        records=[record(i,[labels[i%8],labels[(i+1)%8],"Humans","Adult"]) for i in range(1,65)]
+        out=run_discovery(labels[:2],2000,2010,50,6,Probe(),
+                          lambda q,n:SimpleNamespace(records=records,candidate_count=len(records)),None)
+        self.assertTrue(out.complete,out.error)
+        self.assertEqual(len(out.pairs),13)
+        self.assertTrue(all(r["Review opportunity score"]>0 for r in out.pairs))
+        self.assertEqual(out.model["Status"],"Semantic embeddings unavailable; count-only analysis")
 
 if __name__=="__main__":
     unittest.main()
