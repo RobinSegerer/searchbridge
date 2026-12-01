@@ -1,7 +1,8 @@
 import unittest
 from types import SimpleNamespace
 from mesh_tree_discovery import (cluster_members,missing_neighbors,relevant_parents,
-    harvest_landscape,measure_landscape,measure_missing,REVIEW_FILTER)
+    harvest_landscape,measure_landscape,measure_missing,REVIEW_FILTER,
+    simple_landscape,zero_branch_terms,SIMPLE_REVIEW_FILTER)
 from seed_recall import SearchError
 
 def record(i,terms):return SimpleNamespace(fields={"ID":[str(i)],"MH":terms})
@@ -65,5 +66,50 @@ class TreeDiscoveryTests(unittest.TestCase):
         self.assertIsNone(out.terms[0]["Systematic review / meta-analysis"])
         self.assertFalse(out.terms[0]["Review lead"])
         self.assertTrue(out.errors)
+
+    def test_simple_counts_include_all_publication_types(self):
+        records=[record(1,["Self Concept","X","Y","Humans"]),record(2,["Self Concept","X"])]
+        p=Probe()
+        out=simple_landscape(["Self Concept"],2010,2025,50,10,1,
+            lambda q,n:SimpleNamespace(records=records,candidate_count=2),p,
+            positions_fn=lambda labels:{"X":["F01.100","F02.200"],"Y":["F01.300"]},
+            labels_fn=lambda trees:{t:t for t in trees})
+        self.assertTrue(out.sample["Complete indexed corpus"])
+        self.assertEqual(out.terms[0]["Co-occurrences"],2)
+        self.assertEqual(out.terms[1]["Co-occurrences"],1)
+        self.assertEqual(out.clusters[0]["Co-occurrences"],2)
+        self.assertEqual(out.clusters[0]["Systematic reviews / meta-analyses"],2)
+        self.assertTrue(all(" NOT " not in q for q in p.queries))
+        self.assertTrue(all(SIMPLE_REVIEW_FILTER in q for q in p.queries))
+        self.assertEqual(len(out.groups),2)
+
+    def test_missing_complete_corpus_requires_no_extra_counts(self):
+        records=[record(1,["Self Concept","X","Y"])]
+        p=Probe()
+        out=simple_landscape(["Self Concept"],2010,2025,50,10,1,
+            lambda q,n:SimpleNamespace(records=records,candidate_count=1),p,
+            positions_fn=lambda labels:{"X":["F01.100"],"Y":["F01.300"]},
+            labels_fn=lambda trees:{})
+        before=len(p.queries)
+        result=zero_branch_terms(out,"F01",[{"MeSH":"X"},{"MeSH":"Y"},{"MeSH":"Z"}],p)
+        self.assertEqual(result["Zero co-occurrences"],1)
+        self.assertEqual(result["Rows"][0]["MeSH"],"Z")
+        self.assertEqual(len(p.queries),before)
+
+    def test_missing_incomplete_sample_verifies_all_unobserved(self):
+        records=[record(1,["Self Concept","X"])]
+        p=Probe()
+        out=simple_landscape(["Self Concept"],2010,2025,50,10,1,
+            lambda q,n:SimpleNamespace(records=records,candidate_count=500),p,
+            positions_fn=lambda labels:{"X":["F01.100"]},labels_fn=lambda trees:{})
+        class ZeroProbe(Probe):
+            def count(self,q):
+                if '"Unknown"[mh:noexp]' in q:raise SearchError("Failed query")
+                return 4 if '"Present"[mh:noexp]' in q else 0
+        result=zero_branch_terms(out,"F01",[{"MeSH":x} for x in ["X","Missing","Present","Unknown","Missing2"]],ZeroProbe())
+        self.assertEqual([r["MeSH"] for r in result["Rows"]],["Missing","Missing2"])
+        self.assertEqual(result["Unverified"],1)
+        self.assertEqual(result["Positive outside sample"],1)
+        self.assertEqual(result["Checked candidates"],3)
 
 if __name__=="__main__":unittest.main()
