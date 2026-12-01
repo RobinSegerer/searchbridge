@@ -28,7 +28,7 @@ from pubmed_proximity import (
 from harvesting_ui import render as render_harvesting
 from consensus_harvesting import render as render_consensus, CLUSTER_ENGINE_VERSION as CONSENSUS_ENGINE_VERSION
 from review_pipeline_ui import render as render_review_pipeline
-from research_discovery_ui import render as render_research_discovery
+from mesh_tree_discovery_ui import render as render_research_discovery
 from mesh_expansion import (
     MeSHError, find_exp_headings, expand_mesh_heading, ExplodedHeading,
     display_rows as mesh_display_rows, csv_export as mesh_csv_export,
@@ -73,7 +73,7 @@ with hero_col:
         '<p>Search translation · Semantic reranking · Human review</p></div>',
         unsafe_allow_html=True,
     )
-st.caption("SearchBridge release 2026-12-01 (Discovery Lab 1.2) · Active Consensus engine: " + CONSENSUS_ENGINE_VERSION)
+st.caption("SearchBridge release 2026-12-01 (Discovery Lab 2.0) · Active Consensus engine: " + CONSENSUS_ENGINE_VERSION)
 SAMPLE = """(
   ((College OR university) adj2 (student* OR graduate* OR undergraduate*)).ti,ab,kf.
   OR exp Students/
