@@ -10,7 +10,7 @@ from iterative_cluster_search import _prepare, _deduplicate, _natural_clusters, 
 from semantic_ranking import _unit, _dot
 from seed_recall import query_for, BudgetReached, SearchError
 
-ENGINE_VERSION="5.0.1 — backward cluster elimination"
+ENGINE_VERSION="5.0.2 — backward cluster comparison"
 HIT_CAP=7500
 MAX_FINAL_CLUSTERS=4
 DEFAULT_TIAB=100
@@ -56,23 +56,44 @@ class Result:
     calls: int = 0
     warnings: list = field(default_factory=list)
 
-def display_candidate(result):
-    """Expose a measured draft even when no attempt meets all constraints.
+def candidate_eligible(a):
+    return 0<a.total<=HIT_CAP and not a.warning and 2<=len(a.groups)<=MAX_FINAL_CLUSTERS
 
-    Do not change the certified result or the elimination algorithm.
-    Prefer a positive, warning-free within-cap search, then other positive
-    searches, then a zero-hit diagnostic. Within each category favor recall.
+
+def ranked_candidates(result,limit=3):
+    """Rank distinct AND strategies, never favoring an OR-only diagnostic.
+    Compliant strategies precede all drafts. Within a tier maximize known
+    seed recall, then prefer fewer screening records. A zero-hit query is
+    diagnostic, not a recommended candidate.
     """
-    if result.best is not None:
-        return result.best
+    def tier(a):
+        if candidate_eligible(a):
+            return 3
+        if 0<a.total<=HIT_CAP and not a.warning:
+            return 2  # too many blocks
+        if a.total>0 and not a.warning:
+            return 1  # above the hit cap
+        return 0
+    unique={}
+    for a in result.attempts:
+        if len(a.groups)<2 or a.total<=0 or a.warning:
+            continue
+        unique.setdefault(a.query,a)
+    return sorted(unique.values(),key=lambda a:(
+        -tier(a),-len(a.found),a.total,
+        -mean(b.relevance for b in a.groups),a.iteration))[:limit]
+
+
+def display_candidate(result):
+    """Return a diagnostic only when no positive AND strategy is available."""
+    ranked=ranked_candidates(result)
+    if ranked:
+        return ranked[0]
     if not result.attempts:
         return None
-    def score(a):
-        return (int(0<a.total<=HIT_CAP and not a.warning),
-                int(a.total>0), int(not a.warning), len(a.found),
-                int(a.total<=HIT_CAP), -max(0,a.total-HIT_CAP),
-                -max(0,len(a.groups)-MAX_FINAL_CLUSTERS), -a.iteration)
-    return max(result.attempts,key=score)
+    # Prefer a measured AND diagnostic even if zero-hit or warned.
+    pool=[a for a in result.attempts if len(a.groups)>=2] or result.attempts
+    return max(pool,key=lambda a:(not a.warning,a.total>0,len(a.found),-a.total,-a.iteration))
 
 
 def run_backward(text_rows,mesh_rows,pmids,probe,encoder,metadata=None,
@@ -116,42 +137,33 @@ def run_backward(text_rows,mesh_rows,pmids,probe,encoder,metadata=None,
             warning="PubMed query warning" if _warned(probe,q) or (target and _warned(probe,f"({q}) AND ({ids})")) else ""
             attempt=Attempt(step,list(blocks),q,found,total,removed,warning)
             out.attempts.append(attempt)
-            # Initial clustering can have more than four blocks, but the
-            # exported strategy must respect the previous four-block limit.
-            if 0<total<=HIT_CAP and not warning and len(blocks)<=MAX_FINAL_CLUSTERS:
-                if out.best is None or len(found)>len(out.best.found):
-                    out.best=attempt
-                if target and found==target:
-                    out.best=attempt
-                    out.status="complete"
-                    out.message="All verified seed papers retrieved within the hit cap."
-                    if len(blocks)==1:
-                        out.message+=" Only one concept remains; check thematic scope."
-                    break
-                if not target:
-                    out.best=attempt
-                    out.status="unverified"
-                    out.message="Hit cap checked; no verified seed IDs available."
-                    break
-            # Removing an AND condition can only broaden a well-formed
-            # query. Further eliminations cannot restore the hit cap.
-            if total>HIT_CAP and not warning:
-                out.message=f"Hit cap exceeded at step {step}; further block removal cannot narrow this query."
-                break
+            # Measure the entire nested elimination path, including the
+            # last single block, for the sensitivity/screening-load plot.
+            # These extra measurements do not certify over-cap queries.
             if len(blocks)==1:
-                out.message="Last remaining concept reached."
                 break
             # Rank by raw mean cosine to the question, not by cluster size,
             # frequency, number of seed hits or separate TIAB/MeSH ranks.
             removed=min(blocks,key=lambda b:(b.relevance,b.id))
             blocks=[b for b in blocks if b.id!=removed.id]
-        if out.status=="incomplete":
-            out.message+=(" Best within-cap partial draft retained." if out.best else
-                          " No eligible within-cap strategy verified.")
     except (BudgetReached,SearchError,ValueError,RuntimeError) as exc:
         out.status="partial"
-        out.message=str(exc)+" Best measured draft retained, if available."
+        out.message=str(exc)+" Measured steps retained."
     finally:
         out.calls=getattr(probe,"calls",0)
         out.warnings=list(getattr(probe,"warnings",[]))
+        eligible=[a for a in ranked_candidates(out,limit=len(out.attempts)) if candidate_eligible(a)]
+        out.best=eligible[0] if eligible else None
+        if out.best is not None and target and out.best.found==target:
+            out.status="complete"
+            out.message="All verified seed papers retrieved within the hit cap using at least two concept blocks."
+        elif out.best is not None and not target:
+            out.status="unverified"
+            out.message="Hit cap checked; no verified seed IDs available."
+        elif out.status!="partial":
+            out.status="incomplete"
+            if out.best:
+                out.message="No AND strategy retrieved all verified seeds within the hit cap. Best compliant partial draft shown."
+            elif out.attempts:
+                out.message="No positive, warning-free AND strategy with two to four blocks and at most 7,500 hits was verified. Diagnostic drafts remain available."
     return out
