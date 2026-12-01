@@ -255,11 +255,12 @@ def measure_missing(out,cluster,rows,probe,progress=None):
         r["Observed / peer expected"]=o/local if local and o is not None else None
         r["Peer comparison terms"]=len(ratios)
         r["Gap status"]=("Count unavailable" if o is None else
-                         "No indexed non-review co-occurrence" if o==0 else
+                         "Potential gap — zero despite cluster expectation" if o==0 and local is not None and local>=5 else
+                         "Zero co-occurrences — weak or unknown expectation" if o==0 else
                          "Below cluster benchmark" if local is not None and local>=5 and o<local else
                          "Existing co-occurrence")
         result.append(r)
     return sorted(result,key=lambda r:(r["Non-review co-occurrence"] is None,
-        0 if r["Non-review co-occurrence"]==0 else 1,
+        0 if r["Gap status"].startswith("Potential gap") else 1 if r["Gap status"]=="Below cluster benchmark" else 2,
         r["Observed / peer expected"] if r["Observed / peer expected"] is not None else float("inf"),
         -(r["Expected (cluster peer baseline)"] or 0),r["MeSH"]))
