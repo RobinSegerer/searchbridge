@@ -17,11 +17,24 @@ jobs:
       - name: Verify official MeSH branches and real PubMed counts
         run: |
           python - <<'PY'
-          from mesh_tree_discovery import simple_landscape,full_branch_members,zero_branch_terms
+          from mesh_tree_discovery import simple_landscape,full_branch_members,zero_branch_terms,anchored_queries,SIMPLE_REVIEW_FILTER
           from pubmed_proximity import fetch_pubmed_candidates
           from seed_recall import PubMedProbe
-          p=PubMedProbe(budget=150)
+          p=PubMedProbe(budget=170)
           try:
+              from pubmed_proximity import NCBIClient
+              terms=["Mental Disorders","Depressive Disorder","Anxiety Disorders"]
+              pair,review=anchored_queries(["Adverse Childhood Experiences"],2010,2025,terms)
+              manual='("Adverse Childhood Experiences"[mh:noexp]) AND ("Mental Disorders"[mh:noexp] OR "Depressive Disorder"[mh:noexp] OR "Anxiety Disorders"[mh:noexp]) AND (systematic[sb] OR "Systematic Review"[pt] OR "Meta-Analysis"[pt]) AND ("2010/01/01"[dp] : "2025/12/31"[dp]) AND medline[sb]'
+              anchored=p.count(review)
+              independently=p.count(manual)
+              target_only=p.count('("Adverse Childhood Experiences"[mh:noexp]) AND '+SIMPLE_REVIEW_FILTER+' AND ("2010/01/01"[dp] : "2025/12/31"[dp]) AND medline[sb]')
+              unanchored=p.count('("Mental Disorders"[mh:noexp] OR "Depressive Disorder"[mh:noexp] OR "Anxiety Disorders"[mh:noexp]) AND '+SIMPLE_REVIEW_FILTER+' AND ("2010/01/01"[dp] : "2025/12/31"[dp]) AND medline[sb]')
+              total=p.count(pair)
+              print("ANCHOR TEST:",{"anchored":anchored,"manual":independently,"target_only":target_only,"unanchored":unanchored,"all_cooccurrences":total})
+              print("EXECUTED QUERY:",review)
+              assert 0<anchored==independently<=min(target_only,total)
+              assert anchored<unanchored
               out=simple_landscape(["Adverse Childhood Experiences"],2010,2025,50,10,2,fetch_pubmed_candidates,p)
               print("Sample:",out.sample)
               print("Terms:",[(r["MeSH"],r.get("Co-occurrences"),r.get("Systematic reviews / meta-analyses")) for r in out.terms if r["Selected"]])
