@@ -43,7 +43,7 @@ def checked_count(probe,q):
     n=probe.count(q)
     # PhraseNotFound, FieldNotFound and similar errors make a zero unsafe.
     warnings=[w for w in getattr(probe,"warnings",[]) if w.get("Query")==q
-              and not (w.get("Warning type","").lower()=="outputmessage" and "no items found" in w.get("Details","").lower())]
+              and not (w.get("Warning type","").lower() in ("outputmessage","outputmessages") and "no items found" in w.get("Details","").lower())]
     if warnings:
         raise SearchError("PubMed query warning; count not treated as evidence: "+str(warnings[0].get("Warning type","unknown")))
     return n
