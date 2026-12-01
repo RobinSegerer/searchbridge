@@ -12,7 +12,7 @@ from mesh_expansion import SPARQL, MeSHError, _session, _json_get, _tree_segment
 from research_discovery import mesh, scope, and_query, nonreview, checked_count, SYNTHESIS, SYSTEMATIC, META, PROTOCOL, EXCLUDE
 from seed_recall import SearchError, BudgetReached
 
-VERSION="2.1 — MeSH co-occurrence explorer"
+VERSION="2.2 — anchored review counts"
 PREFIX="""PREFIX meshv: <http://id.nlm.nih.gov/mesh/vocab#>
 PREFIX mesh: <http://id.nlm.nih.gov/mesh/>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -272,6 +272,30 @@ def measure_missing(out,cluster,rows,probe,progress=None):
 # which can cause irrelevant phrase warnings in otherwise valid queries.
 SIMPLE_REVIEW_FILTER='(systematic[sb] OR "Systematic Review"[pt] OR "Meta-Analysis"[pt])'
 
+def anchored_queries(anchors,start,end,members):
+    """Target AND (all cluster members OR-linked) AND review filter.
+    Construct the target from its original labels, not a display label
+    or unanchored branch query. Keep the date/MEDLINE scope identical.
+    """
+    if not anchors or not members:
+        raise ValueError("Target and at least one cluster member are required.")
+    target=and_query(*(mesh(t) for t in dict.fromkeys(anchors)))
+    member_block=" OR ".join(mesh(t) for t in dict.fromkeys(members))
+    pair=and_query(target,member_block,scope(start,end))
+    return pair,and_query(pair,SIMPLE_REVIEW_FILTER)
+
+def anchored_review_count(probe,query,total,anchor_review_total,errors,label):
+    """Any anchored review subset must be <= the target-only review set
+    and <= its own unrestricted result set. Unknown never becomes zero."""
+    n=_count(probe,query,errors,label)
+    if n is not None and ((total is not None and n>total)
+                          or (anchor_review_total is not None and n>anchor_review_total)):
+        errors.append({"Stage":label,"Query":query,
+                       "Error":"Review count exceeds an enclosing result set; count not verified.",
+                       "Review count":n,"All hits":total,"Target review hits":anchor_review_total})
+        return None
+    return n
+
 def full_branch_members(tree,session=None,page_size=500,max_positions=12000):
     """Every active descriptor in this exact tree branch, including its root.
     Uses tree positions, not exploded descriptor labels (polyhierarchy).
@@ -347,27 +371,34 @@ def simple_landscape(anchors,start,end,sample_size,term_limit,depth,fetch,probe,
     # A complete corpus permits exact count calculation from deduplicated
     # PMID sets; otherwise use unrestricted ESearch per observed term.
     complete=out.sample["Complete indexed corpus"]
+    target_review_query=and_query(q,SIMPLE_REVIEW_FILTER)
+    target_review_total=_count(probe,target_review_query,out.errors,"Target review count")
+    out.sample["Target review hits"]=target_review_total
+    out.sample["Target review query"]=target_review_query
     for row in out.terms:
         t=row["MeSH"]
         if not row["Selected"]:continue
         row["Tree numbers"]="; ".join(out.positions.get(t,[]))
         row["Clusters"]="; ".join(names.get(k,k)+" ("+k+")" for k,v in out.groups.items() if t in v) or "Unmapped"
-        pair=and_query(q,mesh(t))
-        review=and_query(pair,SIMPLE_REVIEW_FILTER)
+        pair,review=anchored_queries(anchors,start,end,[t])
         if progress:progress("Counting "+t)
         row["Co-occurrences"]=freq[t] if complete else _count(probe,pair,out.errors,"Term count: "+t)
-        row["Systematic reviews / meta-analyses"]=_count(probe,review,out.errors,"Term reviews: "+t)
+        row["Systematic reviews / meta-analyses"]=anchored_review_count(probe,review,row["Co-occurrences"],target_review_total,out.errors,"Term reviews: "+t)
+        row["Target"]=" AND ".join(anchors)
         row["Query"]=pair
         row["Review query"]=review
     for k,members in out.groups.items():
         title=names.get(k,k)
         if progress:progress("Counting cluster "+title)
-        pair=and_query(q," OR ".join(mesh(t) for t in members))
-        review=and_query(pair,SIMPLE_REVIEW_FILTER)
+        pair,review=anchored_queries(anchors,start,end,members)
         n=sum(any(t in rec.fields["MH"] for t in members) for rec in indexed.values()) if complete else _count(probe,pair,out.errors,"Cluster count: "+title)
         # Use a union, not a sum: the same PMID may have multiple descriptors.
-        rcount=_count(probe,review,out.errors,"Cluster reviews: "+title)
-        out.clusters.append({"Tree":k,"Cluster":title,"Co-occurrences":n,"Systematic reviews / meta-analyses":rcount,
+        rcount=anchored_review_count(probe,review,n,target_review_total,out.errors,"Cluster reviews: "+title)
+        measured_member_reviews=[r["Systematic reviews / meta-analyses"] for r in out.terms if r["MeSH"] in members and r.get("Systematic reviews / meta-analyses") is not None]
+        if rcount is not None and measured_member_reviews and max(measured_member_reviews)>rcount:
+            out.errors.append({"Stage":"Cluster reviews: "+title,"Query":review,"Error":"Cluster review count below member count; count not verified."})
+            rcount=None
+        out.clusters.append({"Tree":k,"Cluster":title,"Target":" AND ".join(anchors),"Co-occurrences":n,"Systematic reviews / meta-analyses":rcount,
                              "Descriptors":len(members),"Members":"; ".join(members),"Query":pair,"Review query":review})
     return out
 
