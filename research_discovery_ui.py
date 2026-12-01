@@ -2,12 +2,14 @@
 from datetime import date
 from urllib.parse import urlencode
 import json
+import re
 import altair as alt
 import pandas as pd
 import streamlit as st
 from research_discovery import VERSION, run_discovery
 from pubmed_proximity import fetch_pubmed_candidates
 from mesh_expansion import lookup_exact_descriptor, MeSHError
+from term_harvesting import ranked_mesh, COMMON_CHECK_TAGS
 from semantic_ranking import load_fastembed_model, EmbeddingError
 from seed_recall import PubMedProbe
 from server_secrets import secret
@@ -15,6 +17,38 @@ from server_secrets import secret
 @st.cache_resource(show_spinner=False)
 def _encoder():
     return load_fastembed_model()
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def _suggest_descriptors(text):
+    """Nominate observed MeSH headings from a small topical PubMed sample.
+    These are suggestions, not automatic synonym mappings. Final input is
+    always verified through exact NLM descriptor lookup."""
+    words=re.findall(r"[^\W_]+",text,flags=re.UNICODE)
+    if not words or len(words)>20 or len(text)>300:
+        raise ValueError("Enter a short concept or phrase.")
+    phrase=" ".join(words)
+    query='("'+phrase+'"[tiab] OR ('+" AND ".join('"'+w+'"[tiab]' for w in words)+')) AND medline[sb]'
+    retrieval=fetch_pubmed_candidates(query,100,secret("NCBI_EMAIL"),secret("NCBI_API_KEY"))
+    rows=ranked_mesh(retrieval.records,top_n=30,exclude_check_tags=True).rows
+    return [(r["MeSH descriptor"],r["Indexed records"]) for r in rows
+            if r["MeSH descriptor"].casefold() not in COMMON_CHECK_TAGS][:15]
+
+def _apply_descriptor(slot):
+    key="discovery_"+slot
+    selected=st.session_state.get("discovery_suggest_"+slot)
+    if selected:
+        st.session_state[key]=selected
+        st.session_state.pop("discovery_suggestions_"+slot,None)
+
+def _find_candidates(slot,raw):
+    if not raw.strip():
+        return
+    try:
+        _,label=lookup_exact_descriptor(raw.strip())
+        rows=[(label,None)]
+    except MeSHError:
+        rows=_suggest_descriptors(raw.strip())
+    st.session_state["discovery_suggestions_"+slot]=(raw.strip(),rows)
 
 def _csv(label,rows,name):
     if rows:
@@ -81,13 +115,23 @@ def render():
     with st.form("discovery_form"):
         a=st.text_input("MeSH concept A",value="Self Concept",key="discovery_a")
         b=st.text_input("MeSH concept B (optional)",value="",key="discovery_b")
-        st.caption("Enter exact preferred MeSH descriptor labels. They are verified against the NLM descriptor lookup. Searches use [mh:noexp].")
+        st.caption("Enter a concept in your own words or a preferred MeSH label. Use Find MeSH descriptors to choose a suitable heading. Analysis uses only verified exact descriptors ([mh:noexp]).")
         c1,c2=st.columns(2)
         end=c2.number_input("End publication year",min_value=1900,max_value=date.today().year,value=date.today().year,key="discovery_end")
         start=c1.number_input("Start publication year",min_value=1900,max_value=date.today().year,value=2010,key="discovery_start")
         sample=st.slider("Records per anchor / neighbor corpus",50,1000,300,50,key="discovery_sample")
         limit=st.slider("Candidate MeSH descriptors",5,30,12,1,key="discovery_limit")
+        find=st.form_submit_button("Find MeSH descriptors")
         submitted=st.form_submit_button("Discover research gaps",type="primary")
+    if find:
+        with st.spinner("Finding matching or related MeSH headings…"):
+            for slot,raw in [("a",a),("b",b)]:
+                if not raw.strip():
+                    continue
+                try:
+                    _find_candidates(slot,raw)
+                except (ValueError,RuntimeError) as exc:
+                    st.warning("MeSH suggestions unavailable: "+str(exc))
     if submitted:
         st.session_state.pop("discovery_result",None)
         anchors=[]
@@ -97,10 +141,18 @@ def render():
             if not a.strip():raise ValueError("Provide concept A.")
             if start>end:raise ValueError("Start year must precede or equal end year.")
             with st.spinner("Verifying MeSH descriptors and loading semantic model…"):
-                for x in [a,b]:
+                missing=False
+                for slot,x in [("a",a),("b",b)]:
                     if x.strip():
-                        _,label=lookup_exact_descriptor(x.strip())
-                        if label not in anchors:anchors.append(label)
+                        try:
+                            _,label=lookup_exact_descriptor(x.strip())
+                            if label not in anchors:anchors.append(label)
+                        except MeSHError:
+                            missing=True
+                            st.warning(f"'{x}' is not an exact preferred MeSH label, or could not be verified. Choose a suggested descriptor below.")
+                            _find_candidates(slot,x)
+                if missing:
+                    raise ValueError("Select the intended MeSH descriptors before running the analysis.")
                 enc=_encoder()
             email,api_key=secret("NCBI_EMAIL"),secret("NCBI_API_KEY")
             probe=PubMedProbe(email=email,api_key=api_key,budget=360)
@@ -113,6 +165,20 @@ def render():
         finally:
             if probe is not None:probe.close()
             progress.empty()
+    for slot,raw in [("a",a),("b",b)]:
+        saved=st.session_state.get("discovery_suggestions_"+slot)
+        if not saved or saved[0]!=raw.strip():
+            continue
+        _,options=saved
+        if options:
+            counts=dict(options)
+            st.selectbox("Suggested MeSH descriptors for concept "+slot.upper(),list(counts),
+                         format_func=lambda t: t if counts[t] is None else f"{t} ({counts[t]} sampled records)",
+                         key="discovery_suggest_"+slot)
+            st.button("Use selected descriptor for "+slot.upper(),key="discovery_apply_"+slot,on_click=_apply_descriptor,args=(slot,))
+            st.caption("Related headings from a PubMed sample are suggestions, not confirmed synonyms. Check the intended meaning before choosing.")
+        else:
+            st.info("No candidate headings found. Try a shorter phrase or another synonym.")
     out=st.session_state.get("discovery_result")
     if out is None:return
     st.markdown("**"+ " + ".join(out.anchors)+f" · {out.start}–{out.end}**")
