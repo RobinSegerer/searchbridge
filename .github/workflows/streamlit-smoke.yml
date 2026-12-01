@@ -19,6 +19,7 @@ on:
       - question_facets.py
       - capped_search.py
       - iterative_cluster_search.py
+      - backward_cluster_search.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -134,7 +135,7 @@ jobs:
                      for line in audit)
           print("Progress-enabled source retrieval and fast DOI dedup verified")
 
-          # Exercise the active iterative path with deterministic embeddings
+          # Exercise the active backward-elimination path with deterministic embeddings
           # and a simulated unrestricted PubMed backend.
           from unittest.mock import MagicMock
           import consensus_harvesting as ch
@@ -150,15 +151,15 @@ jobs:
                       yield (1.,0.) if "depression" in label.lower() else (0.,1.)
           def mock_rank(rows,*args,**kwargs):
               return [dict(r,**{"Hybrid RRF":1.0,"Semantic similarity":1.0}) for r in rows]
-          from iterative_cluster_search import run_iterations
-          def mock_run(text,mesh,target,probe,encoder,metadata,question,progress=None):
+          from backward_cluster_search import run_backward
+          def mock_run(text,mesh,target,probe,encoder,metadata,question,progress=None,**kwargs):
               from cluster_validation import vocabulary
               terms=vocabulary(text,"tiab")+vocabulary(mesh,"mh")
               fake=SetProbe({c:set(target) or {"99"} for t in terms for c in t.clauses()})
-              return run_iterations(text,mesh,target,fake,encoder,metadata,question,progress)
+              return run_backward(text,mesh,target,fake,encoder,metadata,question,progress,**kwargs)
           result.session_state["consensus_corpus"]=("What is the association between sleep quality and depression?",seeds,1)
           result.session_state["consensus_mesh"]=(mesh,matches,2)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"run_iterations",mock_run), patch.object(ch,"_consensus_encoder",return_value=Encoder()), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"run_backward",mock_run), patch.object(ch,"_consensus_encoder",return_value=Encoder()), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               assert not result.exception
               assert {"Seed papers","Title / abstract terms","MeSH terms"} <= {t.label for t in result.tabs}
@@ -173,11 +174,11 @@ jobs:
               assert '"Depression"[mh]' in v.best.query
               assert "\nAND\n" in v.best.query
           result.session_state["consensus_mesh"]=(mesh,[dict(m,PMID="",Status="Not found") for m in matches],0)
-          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"run_iterations",mock_run), patch.object(ch,"_consensus_encoder",return_value=Encoder()), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
+          with patch.object(ch,"apply_ranking",mock_rank), patch.object(ch,"run_backward",mock_run), patch.object(ch,"_consensus_encoder",return_value=Encoder()), patch.object(ch,"_mesh_concept_metadata",return_value=({},[])), patch.object(ch,"PubMedProbe",MagicMock()):
               result.run(timeout=100)
               result.button(key="consensus_auto_generate").click()
               result.run(timeout=100)
               assert not result.exception
               assert result.session_state["consensus_recall_result"].status=="unverified"
-          print("Consensus iterative ranked clustering UI tested")
+          print("Consensus backward cluster elimination UI tested")
           PY
