@@ -22,6 +22,8 @@ on:
       - backward_cluster_search.py
       - research_discovery.py
       - research_discovery_ui.py
+      - mesh_tree_discovery.py
+      - mesh_tree_discovery_ui.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -184,17 +186,20 @@ jobs:
               assert result.session_state["consensus_recall_result"].status=="unverified"
           print("Consensus backward cluster elimination UI tested")
           assert "Research Discovery Lab" in {t.label for t in result.tabs}
-          from research_discovery import run_discovery
-          from test_research_discovery import record, Encoder as DiscoveryEncoder, Probe as DiscoveryProbe
+          from mesh_tree_discovery import harvest_landscape, measure_landscape
+          from test_mesh_tree_discovery import record, Probe as TreeProbe
           from types import SimpleNamespace
-          labels=["Self Concept","Depression","Anxiety","Social Support","Resilience, Psychological","Memory","Emotions","Education"]
-          records=[record(i,[labels[i%8],labels[(i+1)%8],"Humans","Adult"]) for i in range(1,65)]
-          def discovery_fetch(q,n):
-              return SimpleNamespace(records=records,candidate_count=len(records))
-          discovery=run_discovery(labels[:2],2000,2010,50,6,DiscoveryProbe(),discovery_fetch,DiscoveryEncoder())
-          assert discovery.complete, discovery.error
-          result.session_state["discovery_result"]=discovery
+          records=[record(1,["Self Concept","X","Y","Humans"]),record(2,["Self Concept","X"])]
+          discovery=harvest_landscape(["Self Concept"],2010,2025,50,10,2,
+              lambda q,n:SimpleNamespace(records=records,candidate_count=500,translation="translated"),
+              positions_fn=lambda labels:{"X":["F01.100.200","F02.300"],"Y":["F01.100.300"]},
+              labels_fn=lambda trees:{t:"Branch "+t for t in trees})
+          measure_landscape(discovery,TreeProbe())
+          result.session_state["tree_landscape"]=discovery
           result.run(timeout=100)
-          assert not result.exception, "Discovery UI failed"
-          assert {"Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network"} <= {t.label for t in result.tabs}
+          for issue in result.exception:
+              print("TREE DISCOVERY UI EXCEPTION:",issue.message)
+          assert not result.exception, "Tree discovery UI failed"
+          assert any("Systematic review opportunities" in str(m.value) for m in result.markdown)
+          assert any("Explore a thematic cluster" in str(m.value) for m in result.markdown)
           PY
