@@ -184,8 +184,16 @@ jobs:
               assert result.session_state["consensus_recall_result"].status=="unverified"
           print("Consensus backward cluster elimination UI tested")
           assert "Research Discovery Lab" in {t.label for t in result.tabs}
-          from research_discovery import Discovery
-          result.session_state["discovery_result"]=Discovery(["Self Concept"],2010,2025,complete=True)
+          from research_discovery import run_discovery
+          from test_research_discovery import record, Encoder as DiscoveryEncoder, Probe as DiscoveryProbe
+          from types import SimpleNamespace
+          labels=["Self Concept","Depression","Anxiety","Social Support","Resilience, Psychological","Memory","Emotions","Education"]
+          records=[record(i,[labels[i%8],labels[(i+1)%8],"Humans","Adult"]) for i in range(1,65)]
+          def discovery_fetch(q,n):
+              return SimpleNamespace(records=records,candidate_count=len(records))
+          discovery=run_discovery(labels[:2],2000,2010,50,6,DiscoveryProbe(),discovery_fetch,DiscoveryEncoder())
+          assert discovery.complete, discovery.error
+          result.session_state["discovery_result"]=discovery
           result.run(timeout=100)
           assert not result.exception, "Discovery UI failed"
           assert {"Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network"} <= {t.label for t in result.tabs}
