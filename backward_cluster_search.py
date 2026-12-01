@@ -80,7 +80,7 @@ def ranked_candidates(result,limit=3):
             continue
         unique.setdefault(a.query,a)
     return sorted(unique.values(),key=lambda a:(
-        -tier(a),-len(a.found),a.total,
+        -tier(a),-len(a.found),a.total,-len(a.groups),
         -mean(b.relevance for b in a.groups),a.iteration))[:limit]
 
 
