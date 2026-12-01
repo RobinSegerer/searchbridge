@@ -1,0 +1,301 @@
+"""Exploratory research discovery. Sampled networks nominate candidates;
+live PubMed counts measure pairs. Models are local, exploratory and not
+validated predictions of true research gaps."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from itertools import combinations
+from math import log, log1p, sqrt
+from datetime import date
+import random
+import re
+import numpy as np
+from term_harvesting import COMMON_CHECK_TAGS
+from semantic_ranking import _unit
+from seed_recall import SearchError, BudgetReached
+
+VERSION="1.0 — contextual gap discovery"
+SYSTEMATIC='(systematic[sb] OR "Systematic Review"[pt] OR "systematic review*"[tiab])'
+META='("Meta-Analysis"[pt] OR "meta-analy*"[tiab])'
+SCOPING='("scoping review*"[tiab] OR "Scoping Review"[pt])'
+SYNTHESIS=f"({SYSTEMATIC} OR {META} OR {SCOPING})"
+PROTOCOL='("review protocol"[tiab] OR "systematic review protocol"[tiab] OR "protocol for a systematic review"[tiab])'
+NONPRIMARY=f'({SYNTHESIS} OR "Review"[pt] OR "Editorial"[pt] OR "Letter"[pt] OR "Comment"[pt] OR {PROTOCOL})'
+EXCLUDE={x.casefold() for x in COMMON_CHECK_TAGS}|{"research design","models, statistical","meta-analysis as topic","systematic reviews as topic","review literature as topic","statistics as topic","reproducibility of results","methods","surveys and questionnaires"}
+AGE={"infant","infant, newborn","child","child, preschool","adolescent","young adult","adult","middle aged","aged","aged, 80 and over"}
+
+def mesh(label):
+    if not label or len(label)>300 or any(c in label for c in '"[]\r\n'):
+        raise ValueError("Use exact preferred MeSH descriptor names.")
+    return f'"{label}"[mh:noexp]'
+
+def scope(start,end):
+    if not 1900<=start<=end<=date.today().year:
+        raise ValueError("Invalid publication year range.")
+    return f'("{start}/01/01"[dp] : "{end}/12/31"[dp]) AND medline[sb]'
+
+def and_query(*parts):
+    return " AND ".join(f"({p})" for p in parts if p)
+
+def nonreview(q):
+    return f"({q}) NOT ({NONPRIMARY})"
+
+def checked_count(probe,q):
+    n=probe.count(q)
+    # PhraseNotFound, FieldNotFound and similar errors make a zero unsafe.
+    warnings=[w for w in getattr(probe,"warnings",[]) if w.get("Query")==q]
+    if warnings:
+        raise SearchError("PubMed query warning; count not treated as evidence: "+str(warnings[0].get("Warning type","unknown")))
+    return n
+
+@dataclass
+class Discovery:
+    anchors: list
+    start: int
+    end: int
+    samples: list = field(default_factory=list)
+    terms: list = field(default_factory=list)
+    edges: list = field(default_factory=list)
+    pairs: list = field(default_factory=list)
+    bridges: list = field(default_factory=list)
+    model: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
+    error: str = ""
+    complete: bool = False
+    calls: int = 0
+
+def records_by_id(retrieval):
+    return {r.fields["ID"][0]:r for r in retrieval.records
+            if r.fields.get("ID") and r.fields.get("MH")}
+
+def sampled_network(records,labels):
+    labels=set(labels)
+    freq=Counter()
+    edges=Counter()
+    profiles=defaultdict(Counter)
+    for r in records.values():
+        raw={x.strip() for x in r.fields.get("MH",[]) if x.strip()}
+        selected=sorted(raw&labels)
+        tags={x.casefold() for x in raw}
+        species=("human" if "humans" in tags and "animals" not in tags else
+                 "animal" if "animals" in tags and "humans" not in tags else "mixed/unknown")
+        for t in selected:
+            freq[t]+=1
+            profiles[t][species]+=1
+            for age in tags&AGE:
+                profiles[t]["age:"+age]+=1
+        edges.update(combinations(selected,2))
+    return freq,edges,profiles
+
+def _pair(a,b):
+    return tuple(sorted((a,b)))
+
+def features(a,b,labels,edges,profiles,vectors):
+    # Exclude the target edge itself: neighbor intersection cannot use A-B.
+    neighbors_a={c for c in labels if c not in (a,b) and edges[_pair(a,c)]>0}
+    neighbors_b={c for c in labels if c not in (a,b) and edges[_pair(b,c)]>0}
+    common=neighbors_a&neighbors_b
+    ra=sum(1/max(1,sum(edges[_pair(c,z)]>0 for z in labels if z!=c)) for c in common)
+    sem=float(np.dot(vectors[a],vectors[b]))
+    def distribution(t,keys):
+        x=np.array([profiles[t][k] for k in keys],float)
+        return x/x.sum() if x.sum() else np.zeros(len(keys))
+    pa,pb=[distribution(t,["human","animal","mixed/unknown"]) for t in (a,b)]
+    species=float(np.minimum(pa,pb).sum()) if pa.sum() and pb.sum() else .5
+    incompatible=(profiles[a]["human"]>=5 and profiles[b]["animal"]>=5 and pa[0]>.9 and pb[1]>.9
+                  or profiles[b]["human"]>=5 and profiles[a]["animal"]>=5 and pb[0]>.9 and pa[1]>.9)
+    ages=["age:"+x for x in sorted(AGE)]
+    aa,ab=[distribution(t,ages) for t in (a,b)]
+    age=float(np.minimum(aa,ab).sum()) if aa.sum() and ab.sum() else .5
+    return [sem,log1p(ra),species,age],len(common),bool(incompatible)
+
+def fit_expected(calibration,features_by_pair,marginals,N):
+    """Ridge Poisson log-link with independence offset; training pairs
+    exclude anchors. No inferential p-values: sample-derived predictors and
+    selected pairs make this an exploratory local benchmark."""
+    if len(calibration)<12 or N<=0:
+        return None,{"Status":"Insufficient calibration pairs","Calibration pairs":len(calibration)}
+    pairs=list(calibration)
+    y=np.array([calibration[p] for p in pairs],float)
+    if not np.any(y>0):
+        return None,{"Status":"No positive calibration counts","Calibration pairs":len(pairs)}
+    raw=np.array([features_by_pair[p][0] for p in pairs],float)
+    center=raw.mean(axis=0); scale=np.maximum(raw.std(axis=0),.1)
+    X=np.column_stack([np.ones(len(pairs)),(raw-center)/scale])
+    offset=np.array([log(max(.01,marginals[a]*marginals[b]/N)) for a,b in pairs])
+    penalty=np.diag([.1,5.,5.,5.,5.])
+    beta=np.zeros(X.shape[1])
+    # Damped Newton steps with monotone penalized objective.
+    def objective(b):
+        eta=np.clip(offset+X@b,-30,30)
+        return float(np.exp(eta).sum()-y@eta+.5*b@penalty@b)
+    for _ in range(60):
+        mu=np.exp(np.clip(offset+X@beta,-30,30))
+        delta=np.linalg.solve(X.T@(mu[:,None]*X)+penalty,X.T@(y-mu)-penalty@beta)
+        old=objective(beta); factor=1.
+        while factor>1e-6 and objective(beta+factor*delta)>old:
+            factor*=.5
+        beta+=factor*delta
+        if np.max(np.abs(factor*delta))<1e-6: break
+    mu=np.exp(np.clip(offset+X@beta,-30,30))
+    dispersion=max(1.,float(np.sum((y-mu)**2/np.maximum(mu,1e-6))/max(1,len(y)-len(beta))))
+    def predict(p):
+        x=np.r_[1.,(np.array(features_by_pair[p][0])-center)/scale]
+        a,b=p
+        e=float(np.exp(np.clip(log(max(.01,marginals[a]*marginals[b]/N))+x@beta,-30,30)))
+        return min(e,marginals[a],marginals[b])
+    return predict,{"Status":"Exploratory ridge Poisson benchmark","Calibration pairs":len(pairs),
+                    "Dispersion":dispersion,"Intercept":float(beta[0]),
+                    **{k:float(v) for k,v in zip(["Semantic similarity","Resource allocation","Species overlap","Age overlap"],beta[1:])}}
+
+def latest_review_year(probe,q,start,end):
+    # Binary search cumulative date windows, not a relevance-sorted sample.
+    if not checked_count(probe,and_query(q,SYNTHESIS)):
+        return None
+    lo,hi=start,end
+    while lo<hi:
+        mid=(lo+hi+1)//2
+        if checked_count(probe,and_query(q,SYNTHESIS,f'("{mid}/01/01"[dp] : "{end}/12/31"[dp])')):
+            lo=mid
+        else:
+            hi=mid-1
+    return lo
+
+def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,encoder,progress=None):
+    """fetch(query,limit) returns a PubMed Retrieval. No invented terms."""
+    anchors=list(dict.fromkeys(anchors))
+    if not 1<=len(anchors)<=2 or not 5<=candidate_limit<=30 or not 50<=sample_limit<=1000:
+        raise ValueError("One or two distinct anchors; sample 50–1000, candidates 5–30.")
+    base=scope(start,end)
+    out=Discovery(anchors,start,end)
+    records={}
+    def harvest(term,kind):
+        q=nonreview(and_query(base,mesh(term)))
+        if progress: progress("Harvesting "+term)
+        r=fetch(q,sample_limit)
+        got=records_by_id(r); records.update(got)
+        out.samples.append({"Concept":term,"Source":kind,"Total search hits":r.candidate_count,
+                            "Retrieved":len(r.records),"MeSH-indexed":len(got),"Query":q})
+        return Counter(x for rec in got.values() for x in set(rec.fields.get("MH",[]))
+                       if x.casefold() not in EXCLUDE and x not in anchors)
+    try:
+        seeds=[harvest(a,"Anchor") for a in anchors]
+        top_neighbors=[]
+        for c in seeds:
+            for t,_ in c.most_common(2):
+                if t not in top_neighbors: top_neighbors.append(t)
+        # An independent second-hop corpus permits candidates absent from
+        # either anchor sample, rather than only ranking already-known edges.
+        extra=[harvest(t,"Second-hop neighbor") for t in top_neighbors[:3]]
+        combined=Counter()
+        for c in seeds+extra: combined.update(c)
+        pool=[]
+        # Balance anchor neighborhoods and second-hop candidates.
+        ranked=[list(c.most_common(candidate_limit)) for c in seeds+extra]
+        for i in range(candidate_limit):
+            for items in ranked:
+                if i<len(items) and items[i][0] not in pool:
+                    pool.append(items[i][0])
+                    if len(pool)>=candidate_limit: break
+            if len(pool)>=candidate_limit: break
+        pool=[p for p in pool if combined[p]>=2]
+        labels=anchors+pool
+        if not pool:
+            out.error="No eligible candidate MeSH descriptors in the downloaded records."
+            return out
+        raw=list(encoder.embed(labels,batch_size=32))
+        if len(raw)!=len(labels): raise ValueError("Embedding output mismatch.")
+        vectors={t:_unit(v) for t,v in zip(labels,raw)}
+        if len({len(v) for v in vectors.values()})!=1: raise ValueError("Embedding dimension mismatch.")
+        freq,edges,profiles=sampled_network(records,labels)
+        out.terms=[{"MeSH":t,"Sample documents":freq[t],"Anchor":t in anchors,
+                    "Human-only sample":profiles[t]["human"],"Animal-only sample":profiles[t]["animal"]}
+                   for t in labels]
+        out.edges=[{"A":a,"B":b,"Sample co-occurrence":n} for (a,b),n in edges.most_common()]
+        primary_base=nonreview(base)
+        N=checked_count(probe,primary_base)
+        marginals={}
+        for t in labels:
+            marginals[t]=checked_count(probe,and_query(primary_base,mesh(t)))
+        fp={p:features(*p,labels,edges,profiles,vectors) for p in map(lambda x:_pair(*x),combinations(labels,2))}
+        # Independent calibration pairs (no anchor), selected reproducibly
+        # from the nominated candidate panel, including absent sample edges.
+        calibration_pairs=list(combinations(sorted(pool),2))
+        random.Random(42).shuffle(calibration_pairs)
+        calibration={}
+        for a,b in calibration_pairs[:min(48,len(calibration_pairs))]:
+            if progress: progress("Calibrating expected co-occurrences")
+            calibration[(a,b)]=checked_count(probe,and_query(primary_base,mesh(a),mesh(b)))
+        predict,out.model=fit_expected(calibration,fp,marginals,N)
+        dispersion=out.model.get("Dispersion",1.)
+        targets=list(dict.fromkeys(_pair(a,b) for a in anchors for b in labels if a!=b))
+        for a,b in targets:
+            if progress: progress("Measuring "+a+" / "+b)
+            pair=and_query(base,mesh(a),mesh(b))
+            primary_q=nonreview(pair); review_q=and_query(pair,SYNTHESIS)
+            obs=checked_count(probe,primary_q)
+            rev=checked_count(probe,review_q)
+            x,common,incompatible=fp[(a,b)]
+            exp=predict((a,b)) if predict else None
+            # Do not label improbable/incompatible pairs as primary gaps.
+            compatible=not incompatible and (x[0]>=.35 or common>=2) and x[2]>=.15
+            residual=(obs-exp)/sqrt(max(1.,dispersion*exp)) if exp is not None else None
+            out.pairs.append({"A":a,"B":b,"Non-review records":obs,"Evidence syntheses":rev,
+                "Expected non-review":exp,"Primary residual":residual,
+                "Semantic similarity":x[0],"Shared neighbors":common,"Species overlap":x[2],
+                "Age overlap":x[3],"Compatible":bool(compatible),
+                "Primary gap score":max(0.,-residual) if compatible and exp is not None and exp>=5 else 0.,
+                "Primary query":primary_q,"Review query":review_q,"Pair query":pair})
+        # Review expectation: leave-one-pair-out empirical synthesis rate
+        # for the measured topic panel, not a universal expected rate.
+        for r in out.pairs:
+            peers=[p for p in out.pairs if p is not r and p["Compatible"] and p["Non-review records"]>=10]
+            rate=(sum(p["Evidence syntheses"] for p in peers)+.5)/(sum(p["Non-review records"] for p in peers)+50) if len(peers)>=3 else None
+            expected=rate*r["Non-review records"] if rate is not None else None
+            r["Expected syntheses"]=expected
+            r["Review deficit"]=max(0.,(expected-r["Evidence syntheses"])/sqrt(max(expected or 0,1))) if expected is not None else None
+            r["Review opportunity score"]=(r["Review deficit"] or 0.)*log1p(max(0.,r["Primary residual"] or 0.)+1) if r["Compatible"] and r["Non-review records"]>=10 else 0.
+        # Detailed checks only for high-priority pairs, to bound API calls.
+        shortlist=sorted(out.pairs,key=lambda r:(-r["Review opportunity score"],-r["Non-review records"]))[:min(8,len(out.pairs))]
+        for r in shortlist:
+            q=r["Pair query"]
+            r["Systematic review hits"]=checked_count(probe,and_query(q,SYSTEMATIC))
+            r["Meta-analysis hits"]=checked_count(probe,and_query(q,META))
+            r["Scoping review hits"]=checked_count(probe,and_query(q,SCOPING))
+            r["Protocol hits"]=checked_count(probe,and_query(q,PROTOCOL))
+            # Wider review check includes literal labels in TIAB, and
+            # unindexed records. This is still not a comprehensive search.
+            wide=and_query(scope(start,end).split(" AND medline[sb]")[0],
+                f'({mesh(r["A"])} OR "{r["A"]}"[tiab])',
+                f'({mesh(r["B"])} OR "{r["B"]}"[tiab])',SYNTHESIS)
+            r["Broader review query"]=wide
+            try: r["Broader review hits"]=checked_count(probe,wide)
+            except SearchError as exc:
+                if isinstance(exc,BudgetReached): raise
+                r["Broader review hits"]=None
+                out.warnings.append("Broader literal TIAB review check unavailable for "+r["A"]+" / "+r["B"])
+            if r["Evidence syntheses"]:
+                y=latest_review_year(probe,q,start,end)
+                r["Latest synthesis publication year"]=y
+                r["Non-review records after latest review year"]=checked_count(probe,nonreview(and_query(q,f'("{y+1}/01/01"[dp] : "{end}/12/31"[dp])'))) if y is not None and y<end else 0
+        if len(anchors)==2:
+            # Verify three-way bridges, including candidates with two strong
+            # bilateral links but few articles covering all three concepts.
+            candidates=[]
+            index={_pair(r["A"],r["B"]):r for r in out.pairs}
+            for c in pool:
+                ra,rb=(index[_pair(a,c)] for a in anchors)
+                if ra["Compatible"] and rb["Compatible"]:
+                    candidates.append((min(ra["Non-review records"],rb["Non-review records"]),c,ra,rb))
+            for _,c,ra,rb in sorted(candidates,key=lambda x:(-x[0],x[1]))[:8]:
+                q=and_query(base,*(mesh(t) for t in anchors+[c]))
+                out.bridges.append({"Candidate":c,"A + candidate":ra["Non-review records"],
+                    "B + candidate":rb["Non-review records"],"A + B + candidate":checked_count(probe,nonreview(q)),
+                    "Evidence syntheses":checked_count(probe,and_query(q,SYNTHESIS)),
+                    "Primary query":nonreview(q),"Review query":and_query(q,SYNTHESIS)})
+        out.complete=True
+    except (SearchError,ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
+        out.error=str(exc) or type(exc).__name__
+    finally:
+        out.calls=getattr(probe,"calls",0)
+        out.warnings.extend(str(w) for w in getattr(probe,"warnings",[]))
+    return out
