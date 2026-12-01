@@ -1,0 +1,30 @@
+name: Live Research Discovery harvesting test
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/discovery-live-smoke.yml
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-ci.txt
+      - name: Harvest real ACEs and self-concept descriptors
+        run: |
+          python - <<'PY'
+          from research_discovery import harvest_candidates
+          from pubmed_proximity import fetch_pubmed_candidates
+          for anchor in ["Adverse Childhood Experiences", "Self Concept"]:
+              out, records, pool = harvest_candidates([anchor], 2010, 2025, 50, 10, fetch_pubmed_candidates)
+              for audit in out.samples:
+                  print(audit)
+              print("Observed candidates:", pool)
+              assert out.samples[0]["Retrieved"] > 0, out.error
+              assert out.samples[0]["MeSH-indexed"] > 0, out.error
+              assert pool, out.error
+          PY
