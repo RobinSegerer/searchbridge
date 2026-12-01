@@ -72,8 +72,8 @@ def _details(rows,key):
     i=st.selectbox("Inspect candidate",list(range(len(rows))),format_func=lambda i:rows[i]["A"]+" + "+rows[i]["B"],key=key)
     r=rows[i]
     a,b=st.columns(2)
-    a.metric("Non-review records",r["Non-review records"])
-    b.metric("Evidence synthesis filter hits",r["Evidence syntheses"])
+    a.metric("Non-review records",r["Non-review records"] if r["Non-review records"] is not None else "Not verified")
+    b.metric("Evidence synthesis filter hits",r["Evidence syntheses"] if r["Evidence syntheses"] is not None else "Not verified")
     st.caption("These are bibliographic counts, not screened eligible studies or verified reviews.")
     st.markdown("[Open non-review records in PubMed]("+_pubmed(r["Primary query"])+") · [Open evidence syntheses]("+_pubmed(r["Review query"])+")")
     if r.get("Broader review query"):
@@ -183,6 +183,9 @@ def render():
     if out is None:return
     st.markdown("**"+ " + ".join(out.anchors)+f" · {out.start}–{out.end}**")
     if out.error:st.warning("Analysis incomplete: "+out.error)
+    if out.warnings:
+        with st.expander("PubMed query diagnostics (including failed counts)"):
+            st.code("\n".join(out.warnings),language="text")
     if out.complete:st.success("Exploratory analysis completed.")
     st.caption(f"{out.calls} live PubMed count requests. Network features use relevance-sorted samples; count queries use unrestricted matching records in the stated date range and MEDLINE scope.")
     primary,review,update,network,audit=st.tabs(["Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network","Methods & Audit"])
@@ -209,16 +212,41 @@ def render():
             _csv("Download bridge candidates",out.bridges,"bridges.csv")
         _csv("Download primary gap candidates",rows,"primary_gaps.csv")
     with review:
-        st.caption("Review opportunities: unexpectedly high non-review co-occurrence combined with a shortage of evidence synthesis filter hits. All compatible pairs with at least ten non-review records are shown, including zero-score comparators.")
-        rows=sorted([r for r in out.pairs if r["Compatible"] and r["Non-review records"]>=10],key=lambda r:(-(r.get("Review opportunity score") or 0),-r["Non-review records"]))
-        _table(rows,["A","B","Non-review records","Expected non-review","Primary residual","Evidence syntheses","Expected syntheses","Review deficit","Review opportunity score","Systematic review hits","Meta-analysis hits","Scoping review hits","Protocol hits","Broader review hits"])
-        if rows:
-            chart=alt.Chart(pd.DataFrame(rows)).mark_circle(size=90).encode(
+        st.caption("Explore the measured co-occurrence counts and evidence synthesis hits first. The contextual expectation model adds an optional ranking bonus; it never hides measured pairs.")
+        measured=[r for r in out.pairs if r["Non-review records"] is not None and r["Evidence syntheses"] is not None]
+        observed=[r for r in measured if r["Non-review records"]>0]
+        gaps=[r for r in measured if r["Non-review records"]>=10 and r["Evidence syntheses"]==0]
+        c1,c2,c3=st.columns(3)
+        c1.metric("Pairs with both counts",f"{len(measured)}/{len(out.pairs)}")
+        c2.metric("Pairs with non-review records",len(observed))
+        c3.metric("≥10 records, no synthesis hits",len(gaps))
+        if not out.pairs:
+            st.warning("No candidate pairs could be constructed. Check the sample retrieval and the error above; this does not mean no review opportunities exist.")
+        elif not measured:
+            st.warning("No pair has both counts verified. Partial counts and the actual queries remain visible below. Missing counts are not zero.")
+        elif not observed:
+            st.info("All verified pairs have zero non-review hits in the selected MEDLINE/date scope. Try a broader date range or another MeSH descriptor.")
+        min_records=st.number_input("Minimum non-review records (display filter)",min_value=0,max_value=100000,value=0,step=5,key="discovery_review_min")
+        zero_only=st.checkbox("Show only pairs with zero verified synthesis hits",value=False,key="discovery_review_zero")
+        rows=[r for r in out.pairs if (r["Non-review records"] is None and not zero_only and min_records==0)
+              or (r["Non-review records"] is not None and r["Non-review records"]>=min_records
+                  and (not zero_only or r["Evidence syntheses"]==0))]
+        rows.sort(key=lambda r:(r["Review opportunity score"] is None,
+                     -(r["Review opportunity score"] or 0),-(r["Non-review records"] or 0),
+                     -(r.get("All indexed records") or 0),r["A"],r["B"]))
+        _table(rows,["A","B","Sample co-occurrence","All indexed records","Non-review records","Evidence syntheses",
+                     "Review burden (%)","Expected non-review","Primary residual","Expected syntheses","Review deficit",
+                     "Review opportunity score","Review ranking basis","Species conflict","Systematic review hits","Meta-analysis hits",
+                     "Scoping review hits","Protocol hits","Broader review hits"])
+        if not rows and out.pairs:
+            st.info("No pairs satisfy the current display filter. Reset the filter to inspect all measured and partial counts.")
+        if measured:
+            chart=alt.Chart(pd.DataFrame(measured)).mark_circle(size=90).encode(
                 x=alt.X("Non-review records:Q",scale=alt.Scale(type="symlog")),
                 y=alt.Y("Evidence syntheses:Q",scale=alt.Scale(type="symlog")),
                 color=alt.Color("Review opportunity score:Q"),tooltip=["A:N","B:N","Non-review records:Q","Evidence syntheses:Q","Review opportunity score:Q"])
             st.altair_chart(chart.properties(height=320),use_container_width=True)
-        st.caption("Review expectation is a leave-one-pair-out local synthesis rate. Filter categories overlap; protocols and broader review checks require manual screening. A zero is not proof of absence.")
+        st.caption("Ranking starts with log(1 + non-review count) / (1 + synthesis hits), then rewards unexpectedly high co-occurrence and a shortage of syntheses relative to local peers when these estimates are available. A zero synthesis count is a lead, not proof of a review gap. Filter hits are not screened studies or confirmed reviews.")
         _details(rows,"discovery_review_detail")
         _csv("Download review opportunities",rows,"review_opportunities.csv")
     with update:
@@ -236,7 +264,7 @@ def render():
     with audit:
         st.markdown("**Model**")
         st.json(out.model)
-        st.caption("Ridge Poisson regression with independence offset, semantic similarity, resource allocation (shared neighbors), species and age overlap; calibration pairs exclude the anchors. Dispersion scales residuals. No calibrated significance or historical validation is claimed. Sampled context and candidate selection can bias expectations. The review score combines a positive primary residual with a local synthesis deficit.")
+        st.caption("Ridge Poisson regression with independence offset, semantic similarity, resource allocation (shared neighbors), species and age overlap; calibration pairs exclude the anchors. Dispersion scales residuals. No calibrated significance or historical validation is claimed. Sampled context and candidate selection can bias expectations. The review score starts with a count-based ranking and adds bonuses for a positive primary residual and local synthesis deficit when available.")
         _table(out.samples,["Concept","Source","Total search hits","Retrieved","MeSH-indexed","Query"])
         _csv("Download sample provenance",out.samples,"samples.csv")
         _csv("Download all measured pairs and queries",out.pairs,"all_pairs.csv")
