@@ -12,7 +12,7 @@ from mesh_expansion import SPARQL, MeSHError, _session, _json_get, _tree_segment
 from research_discovery import mesh, scope, and_query, nonreview, checked_count, SYNTHESIS, SYSTEMATIC, META, PROTOCOL, EXCLUDE
 from seed_recall import SearchError, BudgetReached
 
-VERSION="2.0 — MeSH tree discovery"
+VERSION="2.1 — MeSH co-occurrence explorer"
 PREFIX="""PREFIX meshv: <http://id.nlm.nih.gov/mesh/vocab#>
 PREFIX mesh: <http://id.nlm.nih.gov/mesh/>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -264,3 +264,160 @@ def measure_missing(out,cluster,rows,probe,progress=None):
         0 if r["Gap status"].startswith("Potential gap") else 1 if r["Gap status"]=="Below cluster benchmark" else 2,
         r["Observed / peer expected"] if r["Observed / peer expected"] is not None else float("inf"),
         -(r["Expected (cluster peer baseline)"] or 0),r["MeSH"]))
+
+
+# Simple, descriptive explorer (active UI).
+# No expected values, predictions, non-review exclusions, or peer scores.
+# Keep the review filter explicit and avoid nested wildcard/title expressions
+# which can cause irrelevant phrase warnings in otherwise valid queries.
+SIMPLE_REVIEW_FILTER='(systematic[sb] OR "Systematic Review"[pt] OR "Meta-Analysis"[pt])'
+
+def full_branch_members(tree,session=None,page_size=500,max_positions=12000):
+    """Every active descriptor in this exact tree branch, including its root.
+    Uses tree positions, not exploded descriptor labels (polyhierarchy).
+    Fail rather than silently truncate a broad branch.
+    """
+    if not TREE.fullmatch(tree):raise ValueError("Invalid MeSH tree number.")
+    if not 1<=page_size<=500:raise ValueError("Invalid page size.")
+    own=session is None
+    session=session or _session()
+    rows={}
+    offset=0
+    try:
+        while True:
+            q="""SELECT DISTINCT ?tree ?label
+FROM <http://id.nlm.nih.gov/mesh> WHERE {
+ ?tree meshv:parentTreeNumber* mesh:"""+tree+""" .
+ ?d meshv:treeNumber ?tree ; rdfs:label ?label ; meshv:active 1 .
+ FILTER(lang(?label) = "en")
+} ORDER BY ?tree ?label LIMIT """+str(page_size)+" OFFSET "+str(offset)
+            batch=_bindings(session,q,page_size+1)
+            for item in batch:
+                pos=_tree_segment(item["tree"]["value"])
+                if pos!=tree and not pos.startswith(tree+"."):
+                    raise MeSHError("Unexpected tree position in branch response.")
+                label=item["label"]["value"]
+                rows.setdefault(label,set()).add(pos)
+            offset+=len(batch)
+            if len(batch)<page_size:break
+            if offset>=max_positions:
+                raise MeSHError("Branch exceeds the safety limit; choose a deeper MeSH branch.")
+    finally:
+        if own:session.close()
+    return [{"MeSH":label,"Tree numbers":"; ".join(sorted(positions))}
+            for label,positions in sorted(rows.items())]
+
+
+def simple_landscape(anchors,start,end,sample_size,term_limit,depth,fetch,probe,
+                     positions_fn=label_positions,labels_fn=branch_labels,progress=None):
+    """One run produces tables 1–3. All hits include all publication types.
+    Candidate selection is sample-based; exact counts are not extrapolated.
+    """
+    anchors=list(dict.fromkeys(anchors))
+    if not 1<=len(anchors)<=2 or not 50<=sample_size<=10000 or not 10<=term_limit<=150:
+        raise ValueError("Invalid target, harvest limit or term limit.")
+    q=and_query(scope(start,end),*(mesh(a) for a in anchors))
+    out=Landscape(anchors,start,end,depth,q)
+    if progress:progress("Retrieving indexed records")
+    r=fetch(q,sample_size)
+    indexed={x.fields["ID"][0]:x for x in r.records if x.fields.get("ID") and x.fields.get("MH")}
+    excluded=EXCLUDED|{a.casefold() for a in anchors}
+    freq=Counter()
+    for rec in indexed.values():
+        freq.update({t.strip() for t in rec.fields["MH"] if t.strip() and t.strip().casefold() not in excluded})
+    labels=sorted(freq,key=lambda t:(-freq[t],t))
+    selected=labels[:term_limit]
+    out.sample={"PubMed total":r.candidate_count,"Retrieved":len(r.records),"MeSH-indexed":len(indexed),
+                "Distinct candidate descriptors":len(labels),"Selected for exact counts":len(selected),
+                "Complete indexed corpus":len(indexed)==r.candidate_count and len(r.records)==r.candidate_count,
+                "Query":q,"Translation":getattr(r,"translation","")}
+    # Unselected terms remain available in the harvest export; main table
+    # clearly identifies the measured panel.
+    out.terms=[{"MeSH":t,"Sample co-occurrence":freq[t],"Selected":t in selected} for t in labels]
+    if not selected:return out
+    if progress:progress("Mapping terms to official MeSH branches")
+    try:out.positions=positions_fn(selected)
+    except (MeSHError,RuntimeError,ValueError) as exc:
+        out.errors.append({"Stage":"Official tree lookup","Error":str(exc)})
+    out.groups=cluster_members(out.positions,depth)
+    try:names=labels_fn(list(out.groups))
+    except (MeSHError,RuntimeError,ValueError) as exc:
+        out.errors.append({"Stage":"Branch labels","Error":str(exc)})
+        names={}
+    # A complete corpus permits exact count calculation from deduplicated
+    # PMID sets; otherwise use unrestricted ESearch per observed term.
+    complete=out.sample["Complete indexed corpus"]
+    for row in out.terms:
+        t=row["MeSH"]
+        if not row["Selected"]:continue
+        row["Tree numbers"]="; ".join(out.positions.get(t,[]))
+        row["Clusters"]="; ".join(names.get(k,k)+" ("+k+")" for k,v in out.groups.items() if t in v) or "Unmapped"
+        pair=and_query(q,mesh(t))
+        review=and_query(pair,SIMPLE_REVIEW_FILTER)
+        if progress:progress("Counting "+t)
+        row["Co-occurrences"]=freq[t] if complete else _count(probe,pair,out.errors,"Term count: "+t)
+        row["Systematic reviews / meta-analyses"]=_count(probe,review,out.errors,"Term reviews: "+t)
+        row["Query"]=pair
+        row["Review query"]=review
+    for k,members in out.groups.items():
+        title=names.get(k,k)
+        if progress:progress("Counting cluster "+title)
+        pair=and_query(q," OR ".join(mesh(t) for t in members))
+        review=and_query(pair,SIMPLE_REVIEW_FILTER)
+        n=sum(any(t in rec.fields["MH"] for t in members) for rec in indexed.values()) if complete else _count(probe,pair,out.errors,"Cluster count: "+title)
+        # Use a union, not a sum: the same PMID may have multiple descriptors.
+        rcount=_count(probe,review,out.errors,"Cluster reviews: "+title)
+        out.clusters.append({"Tree":k,"Cluster":title,"Co-occurrences":n,"Systematic reviews / meta-analyses":rcount,
+                             "Descriptors":len(members),"Members":"; ".join(members),"Query":pair,"Review query":review})
+    return out
+
+
+def zero_branch_terms(out,tree,branch_rows,probe,progress=None,batch_size=25):
+    """Test all unobserved official members of a chosen branch.
+    Zero OR-batch => every member is absent. Split positive batches;
+    if a query fails, split until the problematic single term is isolated.
+    No zero inferred from a failed query or an incomplete sample.
+    """
+    if tree not in out.groups:raise ValueError("Unknown cluster.")
+    if not 1<=batch_size<=50:raise ValueError("Invalid batch size.")
+    seen={r["MeSH"].casefold() for r in out.terms if r["Sample co-occurrence"]>0}
+    excluded={a.casefold() for a in out.anchors}|EXCLUDED
+    candidates={r["MeSH"]:dict(r) for r in branch_rows
+                if r["MeSH"].casefold() not in seen|excluded}
+    rows=list(candidates.values())
+    zeros=[]; positive=0; unresolved=[]; examined=0
+    complete=out.sample.get("Complete indexed corpus",False)
+    def verify(batch):
+        nonlocal positive,examined
+        if not batch:return
+        if progress:progress(f"Verifying missing terms: {examined}/{len(rows)}")
+        # All sample-observed terms were excluded above. A genuinely complete
+        # indexed corpus therefore proves zero for every remaining member.
+        if complete:
+            count=0
+        else:
+            query=and_query(out.query," OR ".join(mesh(r["MeSH"]) for r in batch))
+            try:count=checked_count(probe,query)
+            except BudgetReached:
+                unresolved.extend(batch);examined+=len(batch);return
+            except SearchError:
+                count=None
+        if count==0:
+            for r in batch:
+                zeros.append(dict(r,**{"Co-occurrences":0,"Query":and_query(out.query,mesh(r["MeSH"]))}))
+            examined+=len(batch)
+        elif len(batch)==1:
+            if count is None:unresolved.extend(batch)
+            else:positive+=1
+            examined+=1
+        else:
+            mid=len(batch)//2
+            verify(batch[:mid]);verify(batch[mid:])
+    for i in range(0,len(rows),batch_size):
+        verify(rows[i:i+batch_size])
+    return {"Tree":tree,"Official descriptors":len({r["MeSH"] for r in branch_rows}),
+            "Already observed":sum(r["MeSH"].casefold() in seen for r in branch_rows),
+            "Excluded":sum(r["MeSH"].casefold() in excluded for r in branch_rows),
+            "Checked candidates":len(rows)-len(unresolved),"Positive outside sample":positive,
+            "Zero co-occurrences":len(zeros),"Unverified":len(unresolved),
+            "Rows":sorted(zeros,key=lambda r:r["MeSH"]),"Unverified terms":unresolved}
