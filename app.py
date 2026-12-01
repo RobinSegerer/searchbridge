@@ -28,6 +28,7 @@ from pubmed_proximity import (
 from harvesting_ui import render as render_harvesting
 from consensus_harvesting import render as render_consensus, CLUSTER_ENGINE_VERSION as CONSENSUS_ENGINE_VERSION
 from review_pipeline_ui import render as render_review_pipeline
+from research_discovery_ui import render as render_research_discovery
 from mesh_expansion import (
     MeSHError, find_exp_headings, expand_mesh_heading, ExplodedHeading,
     display_rows as mesh_display_rows, csv_export as mesh_csv_export,
@@ -165,9 +166,9 @@ def cached_mesh_expansion(name: str, qualifier: str):
     return expand_mesh_heading(ExplodedHeading(name, qualifier))
 
 
-translate_tab, pubmed_tab, ris_tab, harvest_tab, consensus_tab, pipeline_tab, help_tab = st.tabs([
+translate_tab, pubmed_tab, ris_tab, harvest_tab, consensus_tab, pipeline_tab, discovery_tab, help_tab = st.tabs([
     "Search String Translator", "PubMed Proximity Search",
-    "RIS Proximity Checker", "Term Harvesting", "Consensus Search & Harvesting", "Review Pipeline", "Help",
+    "RIS Proximity Checker", "Term Harvesting", "Consensus Search & Harvesting", "Review Pipeline", "Research Discovery Lab", "Help",
 ])
 
 with translate_tab:
@@ -710,6 +711,10 @@ with consensus_tab:
 
 with pipeline_tab:
     render_review_pipeline()
+
+
+with discovery_tab:
+    render_research_discovery()
 
 
 with help_tab:
