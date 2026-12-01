@@ -20,6 +20,8 @@ on:
       - capped_search.py
       - iterative_cluster_search.py
       - backward_cluster_search.py
+      - research_discovery.py
+      - research_discovery_ui.py
       - seed_recall.py
       - server_secrets.py
       - requirements.txt
@@ -181,4 +183,10 @@ jobs:
               assert not result.exception
               assert result.session_state["consensus_recall_result"].status=="unverified"
           print("Consensus backward cluster elimination UI tested")
+          assert "Research Discovery Lab" in {t.label for t in result.tabs}
+          from research_discovery import Discovery
+          result.session_state["discovery_result"]=Discovery(["Self Concept"],2010,2025,complete=True)
+          result.run(timeout=100)
+          assert not result.exception, "Discovery UI failed"
+          assert {"Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network"} <= {t.label for t in result.tabs}
           PY
