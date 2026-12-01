@@ -124,9 +124,13 @@ def render():
         _table(rows,["Cluster","Tree","Co-occurrences","Descriptors","Members"])
         _csv("Download cluster counts",rows,"mesh_clusters.csv")
     with tabs[2]:
-        st.caption("The same cluster queries, additionally restricted to systematic reviews or meta-analyses. These are PubMed filter hits, not manually verified reviews.")
+        target=" AND ".join(out.anchors)
+        st.markdown("**"+target+" AND (MeSH cluster terms) AND (Systematic reviews / meta-analyses)**")
+        st.caption("Each review query requires the target and at least one of the listed cluster descriptors. Counts are restricted to the same date range and MEDLINE scope.")
+        st.metric("Review hits for the target alone",out.sample.get("Target review hits") if out.sample.get("Target review hits") is not None else "Not verified")
+        st.caption("Every cluster review count must be no greater than this reference count.")
         clusters=_sort(out.clusters,"Systematic reviews / meta-analyses")
-        _table(clusters,["Cluster","Tree","Co-occurrences","Systematic reviews / meta-analyses"])
+        _table(clusters,["Cluster","Tree","Co-occurrences","Systematic reviews / meta-analyses","Descriptors","Members"])
         _csv("Download cluster review counts",clusters,"mesh_cluster_reviews.csv")
         if clusters:
             options=[r["Tree"] for r in clusters]
@@ -139,7 +143,15 @@ def render():
             _table(terms,["MeSH","Co-occurrences","Systematic reviews / meta-analyses"])
             cluster=next(r for r in clusters if r["Tree"]==tree)
             if cluster.get("Review query"):
-                st.markdown("[Open cluster review search in PubMed]("+_url(cluster["Review query"])+")")
+                st.markdown("[Open exact cluster review search in PubMed]("+_url(cluster["Review query"])+")")
+                with st.expander("Exact query used for this cluster",expanded=True):
+                    st.code(cluster["Review query"],language="text")
+            if terms:
+                name=st.selectbox("Inspect review query for a single MeSH term",[r["MeSH"] for r in terms],key="tree_simple_review_term")
+                term=next(r for r in terms if r["MeSH"]==name)
+                st.markdown("[Open exact term review search in PubMed]("+_url(term["Review query"])+")")
+                with st.expander("Exact query used for this term"):
+                    st.code(term["Review query"],language="text")
             _csv("Download selected cluster term review counts",terms,"mesh_term_reviews.csv")
     with tabs[3]:
         st.caption("Official descriptors anywhere below the selected tree position (including the root), with verified zero target co-occurrences in the selected indexed PubMed corpus. Not merely absent from the harvested sample.")
