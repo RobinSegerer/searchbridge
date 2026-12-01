@@ -172,7 +172,8 @@ def render():
             row=next(r for r in selected_terms if r["MeSH"]==term)
             _links(row)
             cluster=next(r for r in out.clusters if r["Tree"]==tree)
-            with st.expander("Cluster-level search strings"):_links(cluster)
+            st.markdown("**Cluster-level search strings**")
+            _links(cluster)
         st.markdown("#### Missing elements in this branch")
         st.caption("Search official immediate siblings and children of the harvested terms. Candidates absent from the measured panel are not automatically gaps: verify them in the full PubMed scope first.")
         if st.button("Find neighboring MeSH descriptors",key="tree_find_neighbors"):
