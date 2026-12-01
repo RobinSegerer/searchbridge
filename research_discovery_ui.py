@@ -1,0 +1,178 @@
+"""Streamlit Research Discovery Lab."""
+from datetime import date
+from urllib.parse import urlencode
+import json
+import altair as alt
+import pandas as pd
+import streamlit as st
+from research_discovery import VERSION, run_discovery
+from pubmed_proximity import fetch_pubmed_candidates
+from mesh_expansion import lookup_exact_descriptor, MeSHError
+from semantic_ranking import load_fastembed_model, EmbeddingError
+from seed_recall import PubMedProbe
+from server_secrets import secret
+
+@st.cache_resource(show_spinner=False)
+def _encoder():
+    return load_fastembed_model()
+
+def _csv(label,rows,name):
+    if rows:
+        st.download_button(label,pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig"),
+                           name,"text/csv",key="discovery_"+name)
+
+def _pubmed(q):
+    return "https://pubmed.ncbi.nlm.nih.gov/?"+urlencode({"term":q})
+
+def _table(rows,cols):
+    if not rows:
+        st.info("No measured candidates available.")
+        return
+    data=pd.DataFrame(rows)
+    st.dataframe(data[[c for c in cols if c in data]],hide_index=True,use_container_width=True,
+                 column_config={c:st.column_config.NumberColumn(c,format="%.2f")
+                                for c in ("Expected non-review","Primary residual","Primary gap score","Expected syntheses","Review deficit","Review opportunity score","Semantic similarity","Species overlap","Age overlap") if c in data})
+
+def _details(rows,key):
+    if not rows:return
+    i=st.selectbox("Inspect candidate",list(range(len(rows))),format_func=lambda i:rows[i]["A"]+" + "+rows[i]["B"],key=key)
+    r=rows[i]
+    a,b=st.columns(2)
+    a.metric("Non-review records",r["Non-review records"])
+    b.metric("Evidence synthesis filter hits",r["Evidence syntheses"])
+    st.caption("These are bibliographic counts, not screened eligible studies or verified reviews.")
+    st.markdown("[Open non-review records in PubMed]("+_pubmed(r["Primary query"])+") · [Open evidence syntheses]("+_pubmed(r["Review query"])+")")
+    if r.get("Broader review query"):
+        st.markdown("[Check broader MeSH + literal TIAB review search]("+_pubmed(r["Broader review query"])+")")
+    with st.expander("Exact PubMed queries",expanded=False):
+        st.code(r["Primary query"],language="text")
+        st.code(r["Review query"],language="text")
+        if r.get("Broader review query"):
+            st.code(r["Broader review query"],language="text")
+
+def _network(out):
+    if not out.edges:return
+    import math
+    nodes=[r["MeSH"] for r in out.terms]
+    # Deterministic circular layout; no suggestion that spatial distances
+    # are semantic distances. Anchor nodes are distinguished.
+    positions={t:(math.cos(2*math.pi*i/len(nodes)),math.sin(2*math.pi*i/len(nodes))) for i,t in enumerate(nodes)}
+    edge_rows=[]
+    for r in out.edges[:100]:
+        a,b=r["A"],r["B"]
+        x,y=positions[a]; x2,y2=positions[b]
+        edge_rows.append(dict(r,x=x,y=y,x2=x2,y2=y2))
+    n=pd.DataFrame([dict(r,x=positions[r["MeSH"]][0],y=positions[r["MeSH"]][1]) for r in out.terms])
+    edges=alt.Chart(pd.DataFrame(edge_rows)).mark_rule(opacity=.35).encode(
+        x=alt.X("x:Q",axis=None),y=alt.Y("y:Q",axis=None),
+        x2="x2:Q",y2="y2:Q",strokeWidth=alt.StrokeWidth("Sample co-occurrence:Q",scale=alt.Scale(range=[.4,5]),legend=None),
+        tooltip=["A:N","B:N","Sample co-occurrence:Q"])
+    points=alt.Chart(n).mark_circle(opacity=.9).encode(x=alt.X("x:Q",axis=None),y=alt.Y("y:Q",axis=None),
+        size=alt.Size("Sample documents:Q",scale=alt.Scale(range=[60,700])),
+        color=alt.Color("Anchor:N"),tooltip=["MeSH:N","Sample documents:Q","Human-only sample:Q","Animal-only sample:Q"])
+    text=alt.Chart(n).mark_text(dy=-12,fontSize=10).encode(x="x:Q",y="y:Q",text="MeSH:N")
+    st.altair_chart((edges+points+text).properties(height=500).interactive(),use_container_width=True)
+    st.caption("Circular display of the 100 strongest sampled co-occurrences. Distance in the drawing is not semantic distance.")
+
+def render():
+    st.subheader("Research Discovery Lab")
+    st.caption("Primary Research Gaps · Systematic Review Opportunities · Review Update Opportunities")
+    st.caption(VERSION+" | Exploratory PubMed/MeSH analysis; no generative AI or additional API key required.")
+    with st.form("discovery_form"):
+        a=st.text_input("MeSH concept A",value="Self Concept",key="discovery_a")
+        b=st.text_input("MeSH concept B (optional)",value="",key="discovery_b")
+        st.caption("Enter exact preferred MeSH descriptor labels. They are verified against the NLM descriptor lookup. Searches use [mh:noexp].")
+        c1,c2=st.columns(2)
+        end=c2.number_input("End publication year",min_value=1900,max_value=date.today().year,value=date.today().year,key="discovery_end")
+        start=c1.number_input("Start publication year",min_value=1900,max_value=date.today().year,value=2010,key="discovery_start")
+        sample=st.slider("Records per anchor / neighbor corpus",50,1000,300,50,key="discovery_sample")
+        limit=st.slider("Candidate MeSH descriptors",5,30,12,1,key="discovery_limit")
+        submitted=st.form_submit_button("Discover research gaps",type="primary")
+    if submitted:
+        st.session_state.pop("discovery_result",None)
+        anchors=[]
+        progress=st.empty()
+        probe=None
+        try:
+            if not a.strip():raise ValueError("Provide concept A.")
+            if start>end:raise ValueError("Start year must precede or equal end year.")
+            with st.spinner("Verifying MeSH descriptors and loading semantic model…"):
+                for x in [a,b]:
+                    if x.strip():
+                        _,label=lookup_exact_descriptor(x.strip())
+                        if label not in anchors:anchors.append(label)
+                enc=_encoder()
+            email,api_key=secret("NCBI_EMAIL"),secret("NCBI_API_KEY")
+            probe=PubMedProbe(email=email,api_key=api_key,budget=360)
+            def fetch(q,n):
+                return fetch_pubmed_candidates(q,n,email,api_key)
+            out=run_discovery(anchors,int(start),int(end),int(sample),int(limit),probe,fetch,enc,progress=progress.info)
+            st.session_state["discovery_result"]=out
+        except (ValueError,MeSHError,EmbeddingError,RuntimeError) as exc:
+            st.error(str(exc))
+        finally:
+            if probe is not None:probe.close()
+            progress.empty()
+    out=st.session_state.get("discovery_result")
+    if out is None:return
+    st.markdown("**"+ " + ".join(out.anchors)+f" · {out.start}–{out.end}**")
+    if out.error:st.warning("Analysis incomplete: "+out.error)
+    if out.complete:st.success("Exploratory analysis completed.")
+    st.caption(f"{out.calls} live PubMed count requests. Network features use relevance-sorted samples; count queries use unrestricted matching records in the stated date range and MEDLINE scope.")
+    primary,review,update,network,audit=st.tabs(["Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network","Methods & Audit"])
+    with primary:
+        st.caption("Unexpectedly weak links: compatible concept pairs with a sufficiently high model-based expected count and a negative residual.")
+        rows=sorted([r for r in out.pairs if r["Primary gap score"]>0],key=lambda r:-r["Primary gap score"])
+        if not rows:st.info("No qualifying negative-residual candidates in the measured panel, or insufficient calibration.")
+        _table(rows,["A","B","Non-review records","Expected non-review","Primary residual","Primary gap score","Semantic similarity","Shared neighbors","Species overlap","Age overlap"])
+        if out.pairs:
+            data=pd.DataFrame(out.pairs)
+            if data["Expected non-review"].notna().any():
+                chart=alt.Chart(data).mark_circle(size=80).encode(
+                    x=alt.X("Expected non-review:Q",scale=alt.Scale(type="symlog"),title="Expected non-review records"),
+                    y=alt.Y("Non-review records:Q",scale=alt.Scale(type="symlog"),title="Observed non-review records"),
+                    color=alt.Color("Compatible:N"),tooltip=["A:N","B:N","Non-review records:Q","Expected non-review:Q","Primary residual:Q","Primary gap score:Q"])
+                maxv=max(1.,float(data["Expected non-review"].max()),float(data["Non-review records"].max()))
+                diagonal=alt.Chart(pd.DataFrame({"x":[0,maxv],"y":[0,maxv]})).mark_line(strokeDash=[5,4],color="gray").encode(x="x:Q",y="y:Q")
+                st.altair_chart((chart+diagonal).properties(height=330),use_container_width=True)
+        _details(rows,"discovery_primary_detail")
+        if out.bridges:
+            st.markdown("#### Three-concept bridges")
+            st.caption("Measured bilateral and triple co-occurrences. A small triple count is a hypothesis lead, not proof of mediation or a gap.")
+            _table(out.bridges,["Candidate","A + candidate","B + candidate","A + B + candidate","Evidence syntheses"])
+            _csv("Download bridge candidates",out.bridges,"bridges.csv")
+        _csv("Download primary gap candidates",rows,"primary_gaps.csv")
+    with review:
+        st.caption("Review opportunities: unexpectedly high non-review co-occurrence combined with a shortage of evidence synthesis filter hits. All compatible pairs with at least ten non-review records are shown, including zero-score comparators.")
+        rows=sorted([r for r in out.pairs if r["Compatible"] and r["Non-review records"]>=10],key=lambda r:(-(r.get("Review opportunity score") or 0),-r["Non-review records"]))
+        _table(rows,["A","B","Non-review records","Expected non-review","Primary residual","Evidence syntheses","Expected syntheses","Review deficit","Review opportunity score","Systematic review hits","Meta-analysis hits","Scoping review hits","Protocol hits","Broader review hits"])
+        if rows:
+            chart=alt.Chart(pd.DataFrame(rows)).mark_circle(size=90).encode(
+                x=alt.X("Non-review records:Q",scale=alt.Scale(type="symlog")),
+                y=alt.Y("Evidence syntheses:Q",scale=alt.Scale(type="symlog")),
+                color=alt.Color("Review opportunity score:Q"),tooltip=["A:N","B:N","Non-review records:Q","Evidence syntheses:Q","Review opportunity score:Q"])
+            st.altair_chart(chart.properties(height=320),use_container_width=True)
+        st.caption("Review expectation is a leave-one-pair-out local synthesis rate. Filter categories overlap; protocols and broader review checks require manual screening. A zero is not proof of absence.")
+        _details(rows,"discovery_review_detail")
+        _csv("Download review opportunities",rows,"review_opportunities.csv")
+    with update:
+        rows=sorted([r for r in out.pairs if r.get("Latest synthesis publication year") is not None],key=lambda r:-r["Non-review records after latest review year"])
+        st.caption("Among up to eight shortlisted pairs: number of non-review records published in calendar years after the latest synthesis publication year. This is NOT a count since the last search date; verify the actual review search date and scope before proposing an update.")
+        _table(rows,["A","B","Evidence syntheses","Latest synthesis publication year","Non-review records after latest review year","Broader review hits"])
+        _details(rows,"discovery_update_detail")
+        _csv("Download update candidates",rows,"review_updates.csv")
+    with network:
+        _network(out)
+        _table(out.terms,["MeSH","Sample documents","Anchor","Human-only sample","Animal-only sample"])
+        _table(out.edges,["A","B","Sample co-occurrence"])
+        _csv("Download network nodes",out.terms,"nodes.csv")
+        _csv("Download network edges",out.edges,"edges.csv")
+    with audit:
+        st.markdown("**Model**")
+        st.json(out.model)
+        st.caption("Ridge Poisson regression with independence offset, semantic similarity, resource allocation (shared neighbors), species and age overlap; calibration pairs exclude the anchors. Dispersion scales residuals. No calibrated significance or historical validation is claimed. Sampled context and candidate selection can bias expectations. The review score combines a positive primary residual with a local synthesis deficit.")
+        _table(out.samples,["Concept","Source","Total search hits","Retrieved","MeSH-indexed","Query"])
+        _csv("Download sample provenance",out.samples,"samples.csv")
+        _csv("Download all measured pairs and queries",out.pairs,"all_pairs.csv")
+        st.download_button("Download full JSON audit",json.dumps({"anchors":out.anchors,"start":out.start,"end":out.end,"model":out.model,"samples":out.samples,"terms":out.terms,"edges":out.edges,"pairs":out.pairs,"bridges":out.bridges,"warnings":out.warnings,"error":out.error,"complete":out.complete},ensure_ascii=False,indent=2),"research_discovery_audit.json","application/json",key="discovery_json")
+        if out.warnings:st.warning("\n".join(out.warnings))
