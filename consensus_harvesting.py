@@ -11,7 +11,7 @@ import streamlit as st
 from server_secrets import secret
 from auto_query import group_text
 from seed_recall import PubMedProbe
-from backward_cluster_search import run_backward, ENGINE_VERSION as CLUSTER_ENGINE_VERSION, HIT_CAP, DEFAULT_TIAB, DEFAULT_MESH, MAX_FINAL_CLUSTERS
+from backward_cluster_search import run_backward, display_candidate, ENGINE_VERSION as CLUSTER_ENGINE_VERSION, HIT_CAP, DEFAULT_TIAB, DEFAULT_MESH, MAX_FINAL_CLUSTERS
 from concept_similarity import load_mesh_metadata
 from semantic_ranking import (load_fastembed_model, rerank_title_terms,
     EmbeddingError, MAX_EMBED_CANDIDATES)
@@ -352,29 +352,55 @@ def render_auto(question,papers,text_rows,mesh_rows,matches):
     else:
         st.warning(result.message or "No complete strategy verified.")
     st.caption(f"Initial vocabulary: {result.tiab} TIAB families and {result.mesh} MeSH descriptors before filtering and redundancy checks.")
+    # Show the search itself first, including measured diagnostic drafts
+    # that could not pass the final recall/count/cluster checks.
+    best=display_candidate(result)
+    if best is not None:
+        st.markdown("#### Final search string" if result.status=="complete" and result.best is best else "#### Best measured search string (draft)")
+        reasons=[]
+        if target and best.found!=target:
+            reasons.append(f"{len(target-best.found)} verified seed papers missing")
+        if not target:
+            reasons.append("No verified seed IDs")
+        if best.total>HIT_CAP:
+            reasons.append(f"Exceeds {HIT_CAP:,}-hit cap")
+        if best.total==0:
+            reasons.append("Zero PubMed hits")
+        if len(best.groups)>MAX_FINAL_CLUSTERS:
+            reasons.append(f"More than {MAX_FINAL_CLUSTERS} concept blocks")
+        if best.warning:
+            reasons.append(best.warning)
+        if reasons:
+            st.warning("Not fully validated: "+"; ".join(reasons)+".")
+        a,b,c,d=st.columns(4)
+        a.metric("Selected step",best.iteration)
+        b.metric("Seed recall",f"{len(best.found)}/{len(target)} ({100*len(best.found)/len(target):.1f}%)" if target else "Not verified")
+        c.metric("PubMed hits",f"{best.total:,}")
+        d.metric("Concept blocks",len(best.groups))
+        st.code(best.query,language="text")
+        filename="consensus_backward_query.txt" if result.status=="complete" else "consensus_backward_draft.txt"
+        st.download_button("Download search string",best.query,filename,key="consensus_recall_download")
+        if len(best.groups)==1:
+            st.warning("Only one concept block remains. Review whether the strategy still represents the research question.")
+    elif result.initial_blocks:
+        from seed_recall import query_for
+        q=query_for([b.clauses() for b in result.initial_blocks])
+        st.markdown("#### Initial search string (not validated)")
+        st.warning("No PubMed query could be fully measured. The initial search is shown for manual testing.")
+        st.code(q,language="text")
+        st.download_button("Download unverified draft",q,"consensus_unverified_draft.txt",key="consensus_recall_download")
+    else:
+        st.warning("No search string could be constructed. See the error or vocabulary information above.")
     rows=[{"Step":a.iteration,"Removed cluster":f"C{a.removed_block.id}: {a.removed_block.label}" if a.removed_block else "None (initial)",
            "Removed mean relevance":round(a.removed_block.relevance,4) if a.removed_block else None,
            "Clusters remaining":len(a.groups),"Retained clauses":sum(len(g.clauses()) for g in a.groups),
            "Seeds found":len(a.found) if target else None,"Verified seeds":len(target),
            "PubMed hits":a.total,"Within cap":0<a.total<=HIT_CAP,
-           "Query warning":a.warning,"Selected":a is result.best,"Query":a.query} for a in result.attempts]
+           "Query warning":a.warning,"Selected":a is best,"Query":a.query} for a in result.attempts]
     if rows:
-        st.markdown("#### Backward elimination history")
-        st.dataframe(rows,hide_index=True,use_container_width=True,column_config={"Query":st.column_config.TextColumn("Search string",width="large")})
-        download("Download elimination history",rows,"consensus_backward_history.csv")
-    best=result.best
-    if best is None:
-        st.warning("No positive-hit, warning-free strategy within the hit cap and four-block limit was verified. No final search exported.")
-    else:
-        a,b,c=st.columns(3)
-        a.metric("Selected step",best.iteration)
-        b.metric("Seed recall",f"{len(best.found)}/{len(target)} ({100*len(best.found)/len(target):.1f}%)" if target else "Not verified")
-        c.metric("PubMed hits",f"{best.total:,} / {HIT_CAP:,}")
-        st.markdown("#### Final search string" if result.status=="complete" else "#### Best measured draft (not fully validated)")
-        st.code(best.query,language="text")
-        st.download_button("Download search string",best.query,"consensus_backward_query.txt",key="consensus_recall_download")
-        if len(best.groups)==1:
-            st.warning("Only one concept block remains. Review whether the strategy still represents the research question.")
+        with st.expander("Backward elimination history"):
+            st.dataframe(rows,hide_index=True,use_container_width=True,column_config={"Query":st.column_config.TextColumn("Search string",width="large")})
+            download("Download elimination history",rows,"consensus_backward_history.csv")
     if result.initial_blocks:
         st.markdown("#### Concept clusters and topic relevance")
         st.caption("Mean relevance = arithmetic mean of the cosine similarities between individual term-family embeddings and the research-question embedding. The clusters are frozen before retrieval. Lower-scoring blocks are removed first; the number of terms does not determine removal.")
