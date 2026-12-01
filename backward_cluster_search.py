@@ -10,7 +10,7 @@ from iterative_cluster_search import _prepare, _deduplicate, _natural_clusters, 
 from semantic_ranking import _unit, _dot
 from seed_recall import query_for, BudgetReached, SearchError
 
-ENGINE_VERSION="5.0 — backward cluster elimination"
+ENGINE_VERSION="5.0.1 — backward cluster elimination"
 HIT_CAP=7500
 MAX_FINAL_CLUSTERS=4
 DEFAULT_TIAB=100
@@ -55,6 +55,25 @@ class Result:
     message: str = ""
     calls: int = 0
     warnings: list = field(default_factory=list)
+
+def display_candidate(result):
+    """Expose a measured draft even when no attempt meets all constraints.
+
+    Do not change the certified result or the elimination algorithm.
+    Prefer a positive, warning-free within-cap search, then other positive
+    searches, then a zero-hit diagnostic. Within each category favor recall.
+    """
+    if result.best is not None:
+        return result.best
+    if not result.attempts:
+        return None
+    def score(a):
+        return (int(0<a.total<=HIT_CAP and not a.warning),
+                int(a.total>0), int(not a.warning), len(a.found),
+                int(a.total<=HIT_CAP), -max(0,a.total-HIT_CAP),
+                -max(0,len(a.groups)-MAX_FINAL_CLUSTERS), -a.iteration)
+    return max(result.attempts,key=score)
+
 
 def run_backward(text_rows,mesh_rows,pmids,probe,encoder,metadata=None,
                  question="",progress=None,tiab_limit=DEFAULT_TIAB,mesh_limit=DEFAULT_MESH):
