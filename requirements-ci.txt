@@ -1,2 +1,3 @@
 requests>=2.31,<3
 simplemma>=1.1,<2
+numpy>=1.26,<3
