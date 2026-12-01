@@ -26,7 +26,7 @@ from pubmed_proximity import (
     PubMedError, parsed_terms, build_pubmed_and_query, fetch_pubmed_candidates,
 )
 from harvesting_ui import render as render_harvesting
-from consensus_harvesting import render as render_consensus
+from consensus_harvesting import render as render_consensus, CLUSTER_ENGINE_VERSION as CONSENSUS_ENGINE_VERSION
 from review_pipeline_ui import render as render_review_pipeline
 from mesh_expansion import (
     MeSHError, find_exp_headings, expand_mesh_heading, ExplodedHeading,
@@ -72,6 +72,7 @@ with hero_col:
         '<p>Search translation · Semantic reranking · Human review</p></div>',
         unsafe_allow_html=True,
     )
+st.caption("SearchBridge release 2026-12-01 · Active Consensus engine: " + CONSENSUS_ENGINE_VERSION)
 SAMPLE = """(
   ((College OR university) adj2 (student* OR graduate* OR undergraduate*)).ti,ab,kf.
   OR exp Students/
@@ -701,7 +702,10 @@ with harvest_tab:
 
 
 with consensus_tab:
-    render_consensus()
+    if not CONSENSUS_ENGINE_VERSION.startswith("5.0"):
+        st.error("The deployed entrypoint expects Consensus engine 5.0, but an older module is loaded. Reboot the app and verify the deployment branch.")
+    else:
+        render_consensus()
 
 
 with pipeline_tab:
