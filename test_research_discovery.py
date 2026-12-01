@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from collections import Counter
 from itertools import combinations
 from research_discovery import (features, fit_expected, sampled_network,
-    run_discovery, latest_review_year, checked_count, SYNTHESIS, mesh)
+    run_discovery, latest_review_year, checked_count, SYNTHESIS, mesh, score_review_pairs)
 from seed_recall import SearchError
 import re
 
@@ -79,6 +79,48 @@ class DiscoveryTests(unittest.TestCase):
                 match=re.search(r'"(\d{4})/01/01"\[dp\]',q)
                 return int(not match or int(match.group(1))<=2016)
         self.assertEqual(latest_review_year(YearProbe(),"topic",2000,2020),2016)
+
+    def test_count_based_review_ranking_without_model(self):
+        rows=[{"Non-review records":100,"Evidence syntheses":0,"Compatible":False},
+              {"Non-review records":500,"Evidence syntheses":20,"Compatible":True},
+              {"Non-review records":200,"Evidence syntheses":None}]
+        score_review_pairs(rows)
+        self.assertGreater(rows[0]["Review opportunity score"],rows[1]["Review opportunity score"])
+        self.assertEqual(rows[0]["Review ranking basis"],"Count only")
+        self.assertEqual(rows[2]["Review ranking basis"],"Incomplete PubMed counts")
+        self.assertIsNone(rows[2]["Evidence syntheses"])
+
+    def test_failed_calibration_does_not_hide_measured_pairs(self):
+        labels=["Self Concept","Depression","Anxiety","Social Support","Resilience, Psychological","Memory","Emotions","Education"]
+        records=[record(i,[labels[i%8],labels[(i+1)%8],"Humans","Adult"]) for i in range(1,65)]
+        class BrokenCalibration(Probe):
+            def count(self,q):
+                terms=re.findall(r'"([^"]+)"\[mh:noexp\]',q)
+                if len(terms)==2 and "Self Concept" not in terms and "Depression" not in terms:
+                    raise SearchError("Simulated calibration query warning")
+                return super().count(q)
+        out=run_discovery(labels[:2],2000,2010,50,6,BrokenCalibration(),
+                          lambda q,n:SimpleNamespace(records=records,candidate_count=len(records)),Encoder())
+        self.assertEqual(len(out.pairs),13)
+        self.assertTrue(all(r["Non-review records"]==35 for r in out.pairs))
+        self.assertTrue(all(r["Review opportunity score"]>0 for r in out.pairs))
+        self.assertTrue(all(r["Expected non-review"] is None for r in out.pairs))
+        self.assertTrue(out.warnings)
+
+    def test_failed_synthesis_counts_are_not_zero(self):
+        labels=["Self Concept","Depression","Anxiety","Social Support","Resilience, Psychological","Memory","Emotions","Education"]
+        records=[record(i,[labels[i%8],labels[(i+1)%8],"Humans","Adult"]) for i in range(1,65)]
+        class BrokenSynthesis(Probe):
+            def count(self,q):
+                if "systematic[sb]" in q and '"Review"[pt]' not in q:
+                    raise SearchError("Simulated synthesis filter warning")
+                return super().count(q)
+        out=run_discovery(labels[:2],2000,2010,50,6,BrokenSynthesis(),
+                          lambda q,n:SimpleNamespace(records=records,candidate_count=len(records)),Encoder())
+        self.assertEqual(len(out.pairs),13)
+        self.assertFalse(out.complete)
+        self.assertTrue(all(r["Non-review records"]==35 and r["Evidence syntheses"] is None for r in out.pairs))
+        self.assertTrue(all(r["Review opportunity score"] is None for r in out.pairs))
 
 if __name__=="__main__":
     unittest.main()
