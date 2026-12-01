@@ -6,7 +6,7 @@ import re
 import altair as alt
 import pandas as pd
 import streamlit as st
-from research_discovery import VERSION, run_discovery
+from research_discovery import VERSION, run_discovery, harvest_candidates
 from pubmed_proximity import fetch_pubmed_candidates
 from mesh_expansion import lookup_exact_descriptor, MeSHError
 from term_harvesting import ranked_mesh, COMMON_CHECK_TAGS
@@ -87,7 +87,8 @@ def _details(rows,key):
 def _network(out):
     if not out.edges:return
     import math
-    nodes=[r["MeSH"] for r in out.terms]
+    network_terms=[r for r in out.terms if r.get("Anchor") or r.get("Selected candidate",True)]
+    nodes=[r["MeSH"] for r in network_terms]
     # Deterministic circular layout; no suggestion that spatial distances
     # are semantic distances. Anchor nodes are distinguished.
     positions={t:(math.cos(2*math.pi*i/len(nodes)),math.sin(2*math.pi*i/len(nodes))) for i,t in enumerate(nodes)}
@@ -96,7 +97,7 @@ def _network(out):
         a,b=r["A"],r["B"]
         x,y=positions[a]; x2,y2=positions[b]
         edge_rows.append(dict(r,x=x,y=y,x2=x2,y2=y2))
-    n=pd.DataFrame([dict(r,x=positions[r["MeSH"]][0],y=positions[r["MeSH"]][1]) for r in out.terms])
+    n=pd.DataFrame([dict(r,x=positions[r["MeSH"]][0],y=positions[r["MeSH"]][1]) for r in network_terms])
     edges=alt.Chart(pd.DataFrame(edge_rows)).mark_rule(opacity=.35).encode(
         x=alt.X("x:Q",axis=None),y=alt.Y("y:Q",axis=None),
         x2="x2:Q",y2="y2:Q",strokeWidth=alt.StrokeWidth("Sample co-occurrence:Q",scale=alt.Scale(range=[.4,5]),legend=None),
@@ -122,6 +123,7 @@ def render():
         sample=st.slider("Records per anchor / neighbor corpus",50,1000,300,50,key="discovery_sample")
         limit=st.slider("Candidate MeSH descriptors",5,30,12,1,key="discovery_limit")
         find=st.form_submit_button("Find MeSH descriptors")
+        preview=st.form_submit_button("Preview harvested MeSH terms")
         submitted=st.form_submit_button("Discover research gaps",type="primary")
     if find:
         with st.spinner("Finding matching or related MeSH headings…"):
@@ -132,7 +134,7 @@ def render():
                     _find_candidates(slot,raw)
                 except (ValueError,RuntimeError) as exc:
                     st.warning("MeSH suggestions unavailable: "+str(exc))
-    if submitted:
+    if submitted or preview:
         st.session_state.pop("discovery_result",None)
         anchors=[]
         progress=st.empty()
@@ -153,12 +155,21 @@ def render():
                             _find_candidates(slot,x)
                 if missing:
                     raise ValueError("Select the intended MeSH descriptors before running the analysis.")
-                enc=_encoder()
+                enc=None
+                if submitted:
+                    try:
+                        enc=_encoder()
+                    except EmbeddingError as exc:
+                        st.warning("Semantic model unavailable. Continuing with observed counts: "+str(exc))
             email,api_key=secret("NCBI_EMAIL"),secret("NCBI_API_KEY")
             probe=PubMedProbe(email=email,api_key=api_key,budget=360)
             def fetch(q,n):
                 return fetch_pubmed_candidates(q,n,email,api_key)
-            out=run_discovery(anchors,int(start),int(end),int(sample),int(limit),probe,fetch,enc,progress=progress.info)
+            if preview:
+                out,_,pool=harvest_candidates(anchors,int(start),int(end),int(sample),int(limit),fetch,progress.info)
+                out.model={"Status":"Harvesting preview only","Selected candidates":len(pool)}
+            else:
+                out=run_discovery(anchors,int(start),int(end),int(sample),int(limit),probe,fetch,enc,progress=progress.info)
             st.session_state["discovery_result"]=out
         except (ValueError,MeSHError,EmbeddingError,RuntimeError) as exc:
             st.error(str(exc))
@@ -188,6 +199,20 @@ def render():
             st.code("\n".join(out.warnings),language="text")
     if out.complete:st.success("Pair count analysis completed.")
     st.caption(f"{out.calls} live PubMed count requests. Network features use relevance-sorted samples; count queries use unrestricted matching records in the stated date range and MEDLINE scope.")
+    st.markdown("#### Harvested MeSH candidates")
+    st.caption("Actual descriptors from retrieved MeSH-indexed records, before semantic filtering. Anchor co-occurrences count unique sampled records containing the candidate and at least one anchor.")
+    c1,c2,c3=st.columns(3)
+    anchor_samples=[r for r in out.samples if r.get("Source")=="Anchor"]
+    c1.metric("Anchor records retrieved",sum(r.get("Retrieved",0) for r in anchor_samples))
+    c2.metric("Anchor records with MeSH",sum(r.get("MeSH-indexed",0) for r in anchor_samples))
+    c3.metric("Selected candidates",sum(bool(r.get("Selected candidate")) for r in out.terms))
+    _table(out.samples,["Concept","Source","Total search hits","Retrieved","MeSH-indexed","Distinct candidate terms","Status","Query","PubMed translation"])
+    candidates=[r for r in out.terms if not r.get("Anchor")]
+    _table(candidates,["MeSH","Sample documents","Anchor co-occurrences","Selected candidate"])
+    _csv("Download all harvested MeSH terms",candidates,"harvested_mesh.csv")
+    if out.model.get("Status")=="Harvesting preview only":
+        st.info("Preview complete. Use Discover research gaps to measure candidate pair counts and fit the model.")
+        return
     primary,review,update,network,audit=st.tabs(["Primary Research Gaps","Systematic Review Opportunities","Review Update Opportunities","Concept Network","Methods & Audit"])
     with primary:
         st.caption("Unexpectedly weak links: compatible concept pairs with a sufficiently high model-based expected count and a negative residual.")
