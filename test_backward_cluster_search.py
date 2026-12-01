@@ -61,7 +61,8 @@ class BackwardTests(unittest.TestCase):
         self.assertEqual(r.status,"incomplete")
         self.assertEqual([a.removed_block.label for a in r.attempts[1:]],["gamma","alpha one"])
         self.assertAlmostEqual(r.attempts[2].removed_block.relevance,.55)
-        self.assertEqual(len(r.best.groups),2)
+        self.assertEqual(len(r.best.groups),3)
+        self.assertEqual(r.best.found,{"1"})
         self.assertEqual(r.attempts[-1].found,{"1","2"})
 
     def test_measure_over_cap_for_curve_but_never_validate(self):
