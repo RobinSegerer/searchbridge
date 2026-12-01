@@ -1,6 +1,6 @@
 import unittest
 from math import sqrt
-from backward_cluster_search import run_backward
+from backward_cluster_search import run_backward, display_candidate
 from test_query_redundancy import SetProbe
 from cluster_validation import vocabulary
 
@@ -88,6 +88,31 @@ class BackwardTests(unittest.TestCase):
         r=run_backward(t,[],set(),SetProbe(sets),Encoder(),question="Question")
         self.assertEqual(r.status,"unverified")
         self.assertEqual(r.best.total,1)
+
+    def test_display_over_cap_when_no_eligible_query(self):
+        t=[row("sleep"),row("depression")]
+        sets={c:set(map(str,range(1,8002))) for v in vocabulary(t,"tiab") for c in v.clauses()}
+        r=run_backward(t,[],{"1","2"},SetProbe(sets),Encoder(),question="Question")
+        self.assertIsNone(r.best)
+        self.assertNotEqual(r.status,"complete")
+        shown=display_candidate(r)
+        self.assertEqual(shown.total,8001)
+        self.assertEqual(shown.found,{"1","2"})
+        self.assertIn("\nAND\n",shown.query)
+
+    def test_display_zero_hit_diagnostic(self):
+        t=[row("sleep"),row("depression")]
+        r=run_backward(t,[],{"1","2"},SetProbe({}),Encoder(),question="Question")
+        self.assertIsNone(r.best)
+        self.assertEqual(display_candidate(r).total,0)
+        self.assertTrue(display_candidate(r).query)
+
+    def test_display_preserves_certified_choice(self):
+        t=[row("sleep"),row("depression")]
+        sets={c:{"1","2"} for v in vocabulary(t,"tiab") for c in v.clauses()}
+        r=run_backward(t,[],{"1","2"},SetProbe(sets),Encoder(),question="Question")
+        self.assertEqual(r.status,"complete")
+        self.assertIs(display_candidate(r),r.best)
 
 if __name__=="__main__":
     unittest.main()
