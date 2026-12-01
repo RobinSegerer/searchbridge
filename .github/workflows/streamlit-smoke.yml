@@ -186,20 +186,18 @@ jobs:
               assert result.session_state["consensus_recall_result"].status=="unverified"
           print("Consensus backward cluster elimination UI tested")
           assert "Research Discovery Lab" in {t.label for t in result.tabs}
-          from mesh_tree_discovery import harvest_landscape, measure_landscape
+          from mesh_tree_discovery import simple_landscape
           from test_mesh_tree_discovery import record, Probe as TreeProbe
           from types import SimpleNamespace
           records=[record(1,["Self Concept","X","Y","Humans"]),record(2,["Self Concept","X"])]
-          discovery=harvest_landscape(["Self Concept"],2010,2025,50,10,2,
+          discovery=simple_landscape(["Self Concept"],2010,2025,50,10,2,
               lambda q,n:SimpleNamespace(records=records,candidate_count=500,translation="translated"),
-              positions_fn=lambda labels:{"X":["F01.100.200","F02.300"],"Y":["F01.100.300"]},
+              TreeProbe(),positions_fn=lambda labels:{"X":["F01.100.200","F02.300"],"Y":["F01.100.300"]},
               labels_fn=lambda trees:{t:"Branch "+t for t in trees})
-          measure_landscape(discovery,TreeProbe())
-          result.session_state["tree_landscape"]=discovery
+          result.session_state["tree_simple_result"]=discovery
           result.run(timeout=100)
           for issue in result.exception:
               print("TREE DISCOVERY UI EXCEPTION:",issue.message)
-          assert not result.exception, "Tree discovery UI failed"
-          assert any("Systematic review opportunities" in str(m.value) for m in result.markdown)
-          assert any("Explore a thematic cluster" in str(m.value) for m in result.markdown)
+          assert not result.exception, "Simple tree discovery UI failed"
+          assert {"1. MeSH terms","2. MeSH clusters","3. Systematic reviews","4. Missing MeSH terms"} <= {t.label for t in result.tabs}
           PY
