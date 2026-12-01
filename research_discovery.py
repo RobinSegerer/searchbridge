@@ -13,7 +13,7 @@ from term_harvesting import COMMON_CHECK_TAGS
 from semantic_ranking import _unit
 from seed_recall import SearchError, BudgetReached
 
-VERSION="1.1 — count-first review discovery"
+VERSION="1.2 — direct MeSH harvesting"
 SYSTEMATIC='(systematic[sb] OR "Systematic Review"[pt] OR (systematic[ti] AND review*[ti]))'
 META='("Meta-Analysis"[pt] OR meta-analy*[ti] OR metaanaly*[ti])'
 SCOPING='("Scoping Review"[pt] OR (scoping[ti] AND review*[ti]))'
@@ -96,7 +96,7 @@ def features(a,b,labels,edges,profiles,vectors):
     neighbors_b={c for c in labels if c not in (a,b) and edges[_pair(b,c)]>0}
     common=neighbors_a&neighbors_b
     ra=sum(1/max(1,sum(edges[_pair(c,z)]>0 for z in labels if z!=c)) for c in common)
-    sem=float(np.dot(vectors[a],vectors[b]))
+    sem=float(np.dot(vectors[a],vectors[b])) if vectors is not None else 0.
     def distribution(t,keys):
         x=np.array([profiles[t][k] for k in keys],float)
         return x/x.sum() if x.sum() else np.zeros(len(keys))
@@ -183,56 +183,88 @@ def score_review_pairs(rows):
         r["Review opportunity score"]=log1p(n)/(1+v)*(1+log1p(max(0.,r.get("Primary residual") or 0.)))*(1+log1p(deficit or 0.))
         r["Review ranking basis"]="Count + contextual model" if r.get("Primary residual") is not None else "Count only"
 
+def harvest_candidates(anchors,start,end,sample_limit,candidate_limit,fetch,progress=None):
+    """Fetch indexed anchor records directly, before review filters or models.
+    Second-hop expansion is optional: a failed neighbor cannot erase anchors.
+    All observed candidate descriptors are retained for diagnostic inspection."""
+    base=scope(start,end)
+    out=Discovery(list(anchors),start,end)
+    records={}
+    excluded={a.casefold() for a in anchors}|EXCLUDE
+    def harvest(term,kind):
+        # Do not require publication-type classification for harvesting.
+        q=and_query(base,mesh(term))
+        if progress: progress("Harvesting "+term)
+        audit={"Concept":term,"Source":kind,"Query":q,"Total search hits":None,
+               "Retrieved":0,"MeSH-indexed":0,"Distinct candidate terms":0,"Status":"Pending"}
+        out.samples.append(audit)
+        try:
+            r=fetch(q,sample_limit)
+            audit["Total search hits"]=r.candidate_count
+            audit["Retrieved"]=len(r.records)
+            audit["PubMed translation"]=getattr(r,"translation","")
+            got=records_by_id(r)
+            records.update(got)
+            found=Counter(x.strip() for rec in got.values() for x in set(rec.fields.get("MH",[]))
+                          if x.strip() and x.strip().casefold() not in excluded)
+            audit["MeSH-indexed"]=len(got)
+            audit["Distinct candidate terms"]=len(found)
+            audit["Status"]="OK" if found else ("No search hits" if not r.candidate_count else "No eligible MeSH headings in fetched records")
+            return found
+        except (ValueError,RuntimeError) as exc:
+            audit["Status"]="Retrieval failed: "+str(exc)
+            out.warnings.append(f"{kind}: {term}: {exc}")
+            return Counter()
+    seeds=[harvest(a,"Anchor") for a in anchors]
+    # Candidate expansion is only attempted after an anchor yielded terms.
+    top_neighbors=list(dict.fromkeys(t for c in seeds for t,_ in c.most_common(2)))[:3]
+    extra=[harvest(t,"Second-hop neighbor") for t in top_neighbors]
+    freq=Counter(x.strip() for rec in records.values() for x in set(rec.fields.get("MH",[])) if x.strip())
+    anchor_counts={t:sum(1 for rec in records.values() if t in rec.fields.get("MH",[]) and any(a in rec.fields.get("MH",[]) for a in anchors))
+                   for t in freq if t.casefold() not in excluded}
+    # Prioritize observed anchor co-occurrences, reserving space for second-hop candidates.
+    pool=[]
+    direct=sorted(anchor_counts,key=lambda t:(-anchor_counts[t],-freq[t],t))
+    direct=[t for t in direct if anchor_counts[t]>0]
+    reserve=min(max(1,candidate_limit//4),len([t for t in anchor_counts if anchor_counts[t]==0]))
+    pool.extend(direct[:candidate_limit-reserve])
+    indirect=sorted((t for t in anchor_counts if not anchor_counts[t]),key=lambda t:(-freq[t],t))
+    pool.extend(indirect[:candidate_limit-len(pool)])
+    pool.extend(t for t in direct if t not in pool and len(pool)<candidate_limit)
+    out.terms=[{"MeSH":t,"Sample documents":freq[t],"Anchor co-occurrences":anchor_counts.get(t,0),
+                "Anchor":t in anchors,"Selected candidate":t in pool}
+               for t in list(anchors)+sorted(anchor_counts,key=lambda t:(-anchor_counts[t],-freq[t],t))]
+    if not pool:
+        out.error="No candidate MeSH descriptors harvested. Inspect the retrieval audit: total hits, fetched records, indexed records and headings."
+    return out,records,pool
+
+
 def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,encoder,progress=None):
-    """fetch(query,limit) returns a PubMed Retrieval. No invented terms."""
+    """Harvest first; then count observed pairs, optionally fit a contextual model."""
     anchors=list(dict.fromkeys(anchors))
     if not 1<=len(anchors)<=2 or not 5<=candidate_limit<=30 or not 50<=sample_limit<=1000:
         raise ValueError("One or two distinct anchors; sample 50–1000, candidates 5–30.")
     base=scope(start,end)
-    out=Discovery(anchors,start,end)
-    records={}
-    def harvest(term,kind):
-        q=nonreview(and_query(base,mesh(term)))
-        if progress: progress("Harvesting "+term)
-        r=fetch(q,sample_limit)
-        got=records_by_id(r); records.update(got)
-        out.samples.append({"Concept":term,"Source":kind,"Total search hits":r.candidate_count,
-                            "Retrieved":len(r.records),"MeSH-indexed":len(got),"Query":q})
-        return Counter(x for rec in got.values() for x in set(rec.fields.get("MH",[]))
-                       if x.casefold() not in EXCLUDE and x not in anchors)
+    out,records,pool=harvest_candidates(anchors,start,end,sample_limit,candidate_limit,fetch,progress)
     try:
-        seeds=[harvest(a,"Anchor") for a in anchors]
-        top_neighbors=[]
-        for c in seeds:
-            for t,_ in c.most_common(2):
-                if t not in top_neighbors: top_neighbors.append(t)
-        # An independent second-hop corpus permits candidates absent from
-        # either anchor sample, rather than only ranking already-known edges.
-        extra=[harvest(t,"Second-hop neighbor") for t in top_neighbors[:3]]
-        combined=Counter()
-        for c in seeds+extra: combined.update(c)
-        pool=[]
-        # Balance anchor neighborhoods and second-hop candidates.
-        ranked=[list(c.most_common(candidate_limit)) for c in seeds+extra]
-        for i in range(candidate_limit):
-            for items in ranked:
-                if i<len(items) and items[i][0] not in pool:
-                    pool.append(items[i][0])
-                    if len(pool)>=candidate_limit: break
-            if len(pool)>=candidate_limit: break
-        pool=[p for p in pool if combined[p]>=2]
-        labels=anchors+pool
         if not pool:
-            out.error="No eligible candidate MeSH descriptors in the downloaded records."
             return out
-        raw=list(encoder.embed(labels,batch_size=32))
-        if len(raw)!=len(labels): raise ValueError("Embedding output mismatch.")
-        vectors={t:_unit(v) for t,v in zip(labels,raw)}
-        if len({len(v) for v in vectors.values()})!=1: raise ValueError("Embedding dimension mismatch.")
+        labels=anchors+pool
+        vectors=None
+        try:
+            if encoder is not None:
+                raw=list(encoder.embed(labels,batch_size=32))
+                if len(raw)!=len(labels): raise ValueError("Embedding output mismatch.")
+                vectors={t:_unit(v) for t,v in zip(labels,raw)}
+                if len({len(v) for v in vectors.values()})!=1: raise ValueError("Embedding dimension mismatch.")
+        except (ValueError,RuntimeError) as exc:
+            out.warnings.append("Semantic model unavailable; observed counts remain available: "+str(exc))
+            vectors=None
         freq,edges,profiles=sampled_network(records,labels)
-        out.terms=[{"MeSH":t,"Sample documents":freq[t],"Anchor":t in anchors,
-                    "Human-only sample":profiles[t]["human"],"Animal-only sample":profiles[t]["animal"]}
-                   for t in labels]
+        for r in out.terms:
+            t=r["MeSH"]
+            r["Human-only sample"]=profiles[t]["human"] if t in labels else None
+            r["Animal-only sample"]=profiles[t]["animal"] if t in labels else None
         out.edges=[{"A":a,"B":b,"Sample co-occurrence":n} for (a,b),n in edges.most_common()]
         primary_base=nonreview(base)
         fp={p:features(*p,labels,edges,profiles,vectors) for p in map(lambda x:_pair(*x),combinations(labels,2))}
@@ -284,7 +316,11 @@ def run_discovery(anchors,start,end,sample_limit,candidate_limit,probe,fetch,enc
             val=count(and_query(primary_base,mesh(a),mesh(b)),"Calibration pair")
             if val is not None:calibration[(a,b)]=val
         try:
-            predict,out.model=fit_expected(calibration,fp,marginals,N or 0)
+            if vectors is None:
+                predict=None
+                out.model={"Status":"Semantic embeddings unavailable; count-only analysis"}
+            else:
+                predict,out.model=fit_expected(calibration,fp,marginals,N or 0)
         except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
             predict=None
             out.model={"Status":"Calibration unavailable","Error":str(exc)}
