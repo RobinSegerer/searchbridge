@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from mesh_tree_discovery import (cluster_members,missing_neighbors,relevant_parents,
     harvest_landscape,measure_landscape,measure_missing,REVIEW_FILTER,
-    simple_landscape,zero_branch_terms,SIMPLE_REVIEW_FILTER)
+    simple_landscape,zero_branch_terms,SIMPLE_REVIEW_FILTER,anchored_queries,anchored_review_count)
 from seed_recall import SearchError
 
 def record(i,terms):return SimpleNamespace(fields={"ID":[str(i)],"MH":terms})
@@ -111,5 +111,23 @@ class TreeDiscoveryTests(unittest.TestCase):
         self.assertEqual(result["Unverified"],1)
         self.assertEqual(result["Positive outside sample"],1)
         self.assertEqual(result["Checked candidates"],3)
+
+    def test_anchor_is_mandatory_for_each_or_member_and_review_filter(self):
+        pair,review=anchored_queries(["Adverse Childhood Experiences"],2010,2025,
+                                     ["Mental Disorders","Depressive Disorder","Anxiety Disorders"])
+        expected='(("Adverse Childhood Experiences"[mh:noexp])) AND ("Mental Disorders"[mh:noexp] OR "Depressive Disorder"[mh:noexp] OR "Anxiety Disorders"[mh:noexp]) AND (("2010/01/01"[dp] : "2025/12/31"[dp]) AND medline[sb])'
+        self.assertEqual(pair,expected)
+        self.assertEqual(review,"("+expected+") AND ("+SIMPLE_REVIEW_FILTER+")")
+        pair2,review2=anchored_queries(["Self Concept","Depression"],2010,2025,["Anxiety"])
+        self.assertIn('("Self Concept"[mh:noexp]) AND ("Depression"[mh:noexp])',pair2)
+        self.assertIn('("Anxiety"[mh:noexp])',review2)
+
+    def test_impossible_review_counts_are_unverified(self):
+        p=Probe()
+        errors=[]
+        self.assertIsNone(anchored_review_count(p,SIMPLE_REVIEW_FILTER,1,5,errors,"term"))
+        self.assertIsNone(anchored_review_count(p,SIMPLE_REVIEW_FILTER,5,1,errors,"cluster"))
+        self.assertEqual(len(errors),2)
+        self.assertEqual(anchored_review_count(p,SIMPLE_REVIEW_FILTER,5,5,errors,"ok"),2)
 
 if __name__=="__main__":unittest.main()
