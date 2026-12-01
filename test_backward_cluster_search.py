@@ -1,6 +1,6 @@
 import unittest
 from math import sqrt
-from backward_cluster_search import run_backward, display_candidate
+from backward_cluster_search import run_backward, display_candidate, ranked_candidates, candidate_eligible
 from test_query_redundancy import SetProbe
 from cluster_validation import vocabulary
 
@@ -32,7 +32,7 @@ class BackwardTests(unittest.TestCase):
         sets={c:({"1"} if "nutrition" in c else {"1","2"}) for v in terms for c in v.clauses()}
         r=run_backward(t,m,{"1","2"},SetProbe(sets),Encoder(),question="Question: sleep and depression")
         self.assertEqual(r.status,"complete")
-        self.assertEqual([len(a.groups) for a in r.attempts],[3,2])
+        self.assertEqual([len(a.groups) for a in r.attempts],[3,2,1])
         self.assertEqual(r.attempts[0].found,{"1"})
         self.assertEqual(r.best.found,{"1","2"})
         removed=r.attempts[1].removed_block
@@ -58,17 +58,18 @@ class BackwardTests(unittest.TestCase):
         terms=vocabulary(t,"tiab")
         sets={c:({"1","2"} if "beta" in c else {"1"}) for v in terms for c in v.clauses()}
         r=run_backward(t,[],{"1","2"},SetProbe(sets),ScoredEncoder(),question="Question")
-        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.status,"incomplete")
         self.assertEqual([a.removed_block.label for a in r.attempts[1:]],["gamma","alpha one"])
         self.assertAlmostEqual(r.attempts[2].removed_block.relevance,.55)
-        self.assertEqual(len(r.best.groups),1)
+        self.assertEqual(len(r.best.groups),2)
+        self.assertEqual(r.attempts[-1].found,{"1","2"})
 
-    def test_stop_when_over_cap(self):
+    def test_measure_over_cap_for_curve_but_never_validate(self):
         t=[row("sleep"),row("depression"),row("nutrition")]
         sets={'"sleep"[tiab]':set(map(str,range(1,8002))),
               '"depression"[tiab]':set(map(str,range(1,8002))),'"nutrition"[tiab]':{"1"}}
         r=run_backward(t,[],{"1","2"},SetProbe(sets),Encoder(),question="Question")
-        self.assertEqual(len(r.attempts),2)
+        self.assertEqual(len(r.attempts),3)
         self.assertGreater(r.attempts[-1].total,7500)
         self.assertNotEqual(r.status,"complete")
         self.assertEqual(r.best.total,1)
@@ -113,6 +114,39 @@ class BackwardTests(unittest.TestCase):
         r=run_backward(t,[],{"1","2"},SetProbe(sets),Encoder(),question="Question")
         self.assertEqual(r.status,"complete")
         self.assertIs(display_candidate(r),r.best)
+
+    def test_top_three_prioritize_cap_over_full_recall_and_exclude_single(self):
+        t=[row(x) for x in ["sleep","depression","nutrition","exercise","housing"]]
+        # Monotonic nested sets: more AND blocks narrow retrieval.
+        sets={'"sleep"[tiab]':set(map(str,range(1,100001))),
+              '"depression"[tiab]':set(map(str,range(1,9001))),
+              '"nutrition"[tiab]':set(map(str,range(1,5001))),
+              '"exercise"[tiab]':set(map(str,range(1,401))),
+              '"housing"[tiab]':{"1"}}
+        r=run_backward(t,[],{"1","2","8000"},SetProbe(sets),Encoder(),question="Question")
+        self.assertEqual(len(r.attempts),5)
+        self.assertEqual(r.attempts[-1].total,100000)
+        self.assertEqual(r.attempts[-1].found,{"1","2","8000"})
+        top=ranked_candidates(r)
+        self.assertEqual(len(top),3)
+        self.assertTrue(all(len(a.groups)>=2 for a in top))
+        self.assertTrue(candidate_eligible(top[0]))
+        self.assertLessEqual(top[0].total,7500)
+        self.assertEqual(r.status,"incomplete")
+        self.assertIs(r.best,top[0])
+        self.assertIs(display_candidate(r),top[0])
+        self.assertEqual(len({a.query for a in top}),3)
+        self.assertEqual([a.total for a in r.attempts],sorted(a.total for a in r.attempts))
+
+    def test_fewer_hits_break_equal_recall_ties(self):
+        t=[row(x) for x in ["sleep","depression","nutrition"]]
+        sets={'"sleep"[tiab]':set(map(str,range(1,100001))),
+              '"depression"[tiab]':set(map(str,range(1,1001))),
+              '"nutrition"[tiab]':{"1","2","3"}}
+        r=run_backward(t,[],{"1","2"},SetProbe(sets),Encoder(),question="Question")
+        self.assertEqual([a.total for a in ranked_candidates(r)],[3,1000])
+        self.assertEqual(r.status,"complete")
+        self.assertEqual(r.best.total,3)
 
 if __name__=="__main__":
     unittest.main()
